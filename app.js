@@ -883,5 +883,32 @@ window.resetData = () => {
   db = structuredClone(DEFAULT_DB); save(); render();
 };
 
+/* Some previews (sandboxed frames) block normal form submission, which made
+ * the Log in / Save buttons do nothing. Handle submit ourselves instead. */
+function submitForm(form) {
+  if (!form.reportValidity()) return;
+  form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+}
+document.addEventListener('click', (e) => {
+  const link = e.target.closest('a[href^="#/"]');
+  if (link) {
+    e.preventDefault();
+    closeMenu();
+    if (location.hash === link.getAttribute('href')) render();
+    else location.hash = link.getAttribute('href');
+    return;
+  }
+  const btn = e.target.closest('button');
+  if (!btn || !btn.form || btn.type !== 'submit') return;
+  e.preventDefault();
+  submitForm(btn.form);
+}, true);
+document.addEventListener('keydown', (e) => {
+  const el = e.target;
+  if (e.key !== 'Enter' || !el.form || el.tagName === 'TEXTAREA' || el.tagName === 'BUTTON') return;
+  e.preventDefault();
+  submitForm(el.form);
+}, true);
+
 window.addEventListener('hashchange', render);
 render();

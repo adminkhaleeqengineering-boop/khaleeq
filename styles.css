@@ -162,10 +162,34 @@ tr.click:hover td { background: #f7f9fb; }
 .result b { white-space: nowrap; }
 .note { font-size: 13px; color: var(--muted); margin-top: 8px; }
 
+/* Banners */
+.banner { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: #fff8e1; border: 1px solid #f3d27a; border-radius: var(--radius); padding: 12px 14px; margin-bottom: 16px; }
+.banner.bad { background: #fee2e2; border-color: #f5b5b5; }
+.warn-card { border-color: #f5b5b5; background: #fffafa; }
+.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 14px; margin: 0 0 12px; }
+.check input { width: auto; }
+
+/* Calculator groups */
+.tab-group { margin-bottom: 10px; }
+.tab-label { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin-bottom: 6px; }
+.tab-group .tabs { margin-bottom: 0; }
+#calc { margin-top: 14px; }
+.calc-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+.calc-grid .card { margin-bottom: 0; }
+
 /* Printable document */
-.doc { background: #fff; border: 1px solid var(--line); border-radius: var(--radius); padding: 28px; }
-.doc-head { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; border-bottom: 3px solid var(--brand); padding-bottom: 14px; margin-bottom: 16px; }
-.doc-head .co { font-size: 22px; font-weight: 800; color: var(--brand); }
+.doc { --doc: var(--brand); background: #fff; border: 1px solid var(--line); border-radius: var(--radius); padding: 28px; }
+.doc-head { display: flex; justify-content: space-between; align-items: center; gap: 20px; flex-wrap: wrap; border-bottom: 3px solid var(--doc); padding-bottom: 14px; margin-bottom: 8px; }
+.doc-head .brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.doc-logo { max-width: 100%; object-fit: contain; display: block; }
+.doc-head .co { font-size: 22px; font-weight: 800; color: var(--doc); }
+.doc-head .tagline { color: var(--muted); font-size: 14px; }
+.doc-head .kind { color: var(--doc); }
+.co-contact { color: var(--muted); font-size: 13px; margin-bottom: 16px; }
+.doc-table th { background: var(--doc); color: #fff; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.doc-footer { text-align: center; color: var(--muted); font-size: 13px; margin-top: 24px; border-top: 1px solid var(--line); padding-top: 10px; }
+.doc.preview { padding: 16px; margin-bottom: 8px; }
 .doc-head .kind { font-size: 24px; font-weight: 700; text-align: right; text-transform: uppercase; letter-spacing: 1px; }
 .doc-meta { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; margin-bottom: 16px; }
 .sign { display: flex; justify-content: space-between; margin-top: 60px; gap: 20px; }

@@ -19,23 +19,36 @@ A web app for phone and computer, in **English and اردو**. It covers:
 - **Install on phone**: home-screen icon when opened from the website
 - **Weekly backup reminder**
 
-## Logins (Phase 1)
+## Logins and online sync (Supabase)
 
-| Login    | Sees                          | Starting PIN |
-|----------|-------------------------------|--------------|
-| Admin    | Everything                    | 1234         |
-| Office   | Business, stock, khata        | 1111         |
-| Engineer | Calculator only               | 2222         |
+Everyone has their own email and password. The first account becomes **Admin**; every new account waits until the Admin picks a role in **Users**:
 
-Change the PINs in **Settings & Backup**. Phase 2 replaces PINs with a personal login for each user and syncs data online (Supabase).
+| Role     | Sees                                   |
+|----------|----------------------------------------|
+| Admin    | Everything, including Users            |
+| Office   | Business, stock, khata, expenses       |
+| Engineer | Calculator only (no business data on their phone) |
+| Blocked  | Nothing                                |
+
+Admin and Office data is saved on the device and synced to Supabase, so laptop and mobile show the same data. Offline changes are sent when the internet returns.
+
+### One-time Supabase setup
+
+1. Supabase → **SQL Editor** → New query → paste `supabase/setup.sql` → **Run**.
+2. Supabase → **Authentication → Sign In / Providers → Email** → turn off **Confirm email** (the Admin approves new accounts instead).
+3. Supabase → **Authentication → URL Configuration** → set **Site URL** to the app link (for password reset emails).
+
+The project URL and publishable key are in `app.js` (`CLOUD`). The publishable key is safe in the app; the security rules in `setup.sql` protect the data.
 
 ## Files
 
 - `index.html`, `app.js`, `i18n.js` (Urdu text), `styles.css`: the app
 - `manifest.webmanifest`, `sw.js`, `icon-*.png`: install on phone and offline use
+- `vendor/supabase.js`: Supabase library (v2.119.0), kept in the app so it works offline
+- `supabase/setup.sql`: database tables and security rules
 - `khaleeq-app.html`: the whole app in one file, made with `python3 build.py`
 
 ## Important
 
-Until Phase 2, data is saved in the browser on each device and does not sync between devices.
-Use **Settings & Backup → Download backup**. The app reminds you every week.
+Supabase free projects pause after a week with no use, and the free plan has no automatic backups.
+Use **Settings & Backup → Download backup** now and then; the app reminds you every month.

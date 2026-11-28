@@ -98,6 +98,7 @@ const NAV = [
   { href: '#/reports',           label: 'Reports & Profit',    roles: BIZ },
   { href: '#/calc',              label: 'Engineer Calculator', roles: ['admin', 'engineer'] },
   { href: '#/log',               label: 'Activity Log',        roles: ['admin'] },
+  { href: '#/users',             label: 'Users',               roles: ['admin'], cloudOnly: true },
   { href: '#/settings',          label: 'Settings & Backup',   roles: ['admin'] },
 ];
 
@@ -120,15 +121,244 @@ function load() {
 }
 let db = load();
 let _alloc = null; // cache of payment allocations, cleared on every save
-function save() {
+function saveLocal() {
   _alloc = null;
   try { localStorage.setItem(KEY, JSON.stringify(db)); }
   catch (e) { if (storageOK) alert(t('Could not save data on this device (storage full?). Please download a backup from Settings.')); }
+}
+function save() {
+  saveLocal();
+  if (typeof scheduleSync === 'function') scheduleSync();
 }
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
 
 let role = null;
 try { role = sessionStorage.getItem(SESSION_KEY); } catch (e) { role = null; }
+
+/* ---------- Online account & sync (Supabase) ----------
+ * When the Supabase library is present, each person logs in with their own
+ * email and password, and Admin/Office data is synced between devices.
+ * Every change is saved on the device first, so the app keeps working offline
+ * and sends the changes when the internet comes back. */
+const CLOUD = {
+  url: 'https://zkkyzhenmhevuvjgdjsr.supabase.co',
+  key: 'sb_publishable_yF9hd1OoxS4CwMMmmJpLTg_Tl0G39nv',
+};
+const ME_KEY = 'khaleeq-me';
+const SYNC_KEY = 'khaleeq-sync';
+const STAFF = ['admin', 'office'];
+let sb = null;
+try {
+  if (window.supabase && window.supabase.createClient && CLOUD.url) {
+    sb = window.supabase.createClient(CLOUD.url, CLOUD.key, { auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true } });
+  }
+} catch (e) { sb = null; }
+const cloud = !!sb;
+if (cloud) role = null; // roles come from the account, not from PINs
+let me = null;            // {id, email, name, role}
+let session = null;
+let cloudReady = !cloud;  // true once we know whether someone is logged in
+let recovery = false;     // user opened a password-reset link
+let pendingUsers = 0;     // admin: accounts waiting for approval
+let syncState = 'idle';   // idle | syncing | ok | offline | error
+let syncErr = '';
+let lastSynced = '';
+let syncMeta = { cursor: '', hashes: {} };
+try { syncMeta = { cursor: '', hashes: {}, ...JSON.parse(lsGet(SYNC_KEY) || '{}') }; } catch (e) {}
+const saveSyncMeta = () => lsSet(SYNC_KEY, JSON.stringify(syncMeta));
+const SYNC_COLLS = ['parties', 'docs', 'entries', 'products', 'stockAdj', 'expenses', 'log'];
+const LOCAL_SETTINGS = ['pins', 'firstUse', 'lastBackup', 'backupSnooze'];
+
+function strHash(str) { // small, fast hash used to notice which records changed
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < str.length; i++) { const c = str.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+const sharedSettings = () => { const s = { ...db.settings }; LOCAL_SETTINGS.forEach((k) => delete s[k]); return s; };
+function localRecords() {
+  const out = {};
+  SYNC_COLLS.forEach((c) => (db[c] || []).forEach((r) => { if (r && r.id) out[c + ':' + r.id] = { coll: c, data: r }; }));
+  out.settings = { coll: 'settings', data: sharedSettings() };
+  return out;
+}
+function pendingChanges() {
+  const recs = localRecords();
+  const rows = [];
+  for (const [id, r] of Object.entries(recs)) {
+    const hsh = strHash(JSON.stringify(r.data));
+    if (syncMeta.hashes[id] !== hsh) rows.push({ id, coll: r.coll, data: r.data, deleted: false, _h: hsh });
+  }
+  for (const id of Object.keys(syncMeta.hashes)) {
+    if (recs[id]) continue;
+    if (id.startsWith('log:')) { delete syncMeta.hashes[id]; continue; } // old log lines trimmed on this device only
+    rows.push({ id, coll: id.split(':')[0], data: null, deleted: true, _h: null });
+  }
+  return rows;
+}
+const canSync = () => cloud && session && STAFF.includes(role);
+
+async function pushChanges() {
+  const rows = pendingChanges();
+  for (let i = 0; i < rows.length; i += 200) {
+    const chunk = rows.slice(i, i + 200);
+    const { error } = await sb.from('records').upsert(chunk.map(({ _h, ...r }) => r));
+    if (error) throw new Error(error.message);
+    chunk.forEach((r) => { if (r.deleted) delete syncMeta.hashes[r.id]; else syncMeta.hashes[r.id] = r._h; });
+    saveSyncMeta();
+  }
+}
+
+function applyRow(row) {
+  const id = row.id;
+  const known = syncMeta.hashes[id];
+  if (id === 'settings') {
+    if (strHash(JSON.stringify(sharedSettings())) !== known && known !== undefined) return false; // local change waiting
+    if (row.deleted || !row.data) return false;
+    const keep = {}; LOCAL_SETTINGS.forEach((k) => { keep[k] = db.settings[k]; });
+    db.settings = { ...DEFAULT_DB.settings, ...row.data, ...keep };
+    syncMeta.hashes[id] = strHash(JSON.stringify(sharedSettings()));
+    return true;
+  }
+  const cut = id.indexOf(':');
+  const coll = id.slice(0, cut), rid = id.slice(cut + 1);
+  const arr = db[coll];
+  if (!SYNC_COLLS.includes(coll) || !Array.isArray(arr)) return false;
+  const idx = arr.findIndex((x) => x.id === rid);
+  if (idx >= 0 && strHash(JSON.stringify(arr[idx])) !== known) return false; // edited here, not yet sent
+  if (idx < 0 && known !== undefined) return false;                        // deleted here, not yet sent
+  if (row.deleted) {
+    if (idx >= 0) arr.splice(idx, 1);
+    delete syncMeta.hashes[id];
+  } else {
+    if (idx >= 0) arr[idx] = row.data; else arr.push(row.data);
+    syncMeta.hashes[id] = strHash(JSON.stringify(row.data));
+  }
+  return true;
+}
+
+async function pullChanges() {
+  let changed = false;
+  for (let guard = 0; guard < 100; guard++) {
+    let since = syncMeta.cursor || '1970-01-01T00:00:00Z';
+    // look back a few seconds in case of rows saved at the same moment
+    if (syncMeta.cursor) since = new Date(Date.parse(syncMeta.cursor) - 5000).toISOString();
+    const { data, error } = await sb.from('records').select('id,coll,data,deleted,updated_at')
+      .gt('updated_at', since).order('updated_at', { ascending: true }).limit(1000);
+    if (error) throw new Error(error.message);
+    (data || []).forEach((row) => { if (applyRow(row)) changed = true; });
+    if (data && data.length) syncMeta.cursor = data[data.length - 1].updated_at;
+    saveSyncMeta();
+    if (!data || data.length < 1000 || (data.length && data[data.length - 1].updated_at === since)) break;
+  }
+  if (changed) {
+    db.log.sort((a, b) => (b.at || '').localeCompare(a.at || ''));
+    if (db.log.length > 2000) db.log.length = 2000;
+    saveLocal();
+  }
+  return changed;
+}
+
+let syncing = false, syncAgain = false, syncTimer = null;
+function setSyncState(st, err) {
+  syncState = st; syncErr = err || '';
+  const el = document.getElementById('syncBadge');
+  if (el) el.outerHTML = syncBadge();
+}
+function syncBadge() {
+  if (!canSync()) return '';
+  const n = pendingChanges().length;
+  const map = {
+    syncing: ['⟳', t('Syncing…'), ''],
+    ok: ['✓', t('Synced'), 'ok'],
+    offline: ['⚠', n ? t('Offline – {n} changes waiting', { n }) : t('Offline'), 'warn'],
+    error: ['⚠', t('Sync problem'), 'warn'],
+    idle: ['⟳', n ? t('{n} changes waiting', { n }) : t('Synced'), ''],
+  };
+  const [icon, label, cls] = map[syncState] || map.idle;
+  return `<button id="syncBadge" class="small sync ${cls}" onclick="syncNow(true)" title="${h(syncErr || lastSynced)}">${icon} <span class="sync-label">${label}</span></button>`;
+}
+async function syncNow(manual) {
+  if (!canSync()) return;
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  setSyncState('syncing');
+  let changed = false;
+  try {
+    const { data } = await sb.auth.getSession();
+    if (data && data.session) session = data.session;
+    await pushChanges();
+    changed = await pullChanges();
+    lastSynced = new Date().toLocaleTimeString();
+    if (role === 'admin') {
+      const { count } = await sb.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'pending');
+      if (typeof count === 'number' && count !== pendingUsers) { pendingUsers = count; changed = true; }
+    }
+    setSyncState('ok');
+  } catch (e) {
+    setSyncState(navigator.onLine === false || /fetch|network|Failed/i.test(e.message) ? 'offline' : 'error', e.message);
+    if (manual && syncState === 'error') alert(t('Sync problem') + ': ' + e.message);
+  }
+  syncing = false;
+  if (changed) softRender();
+  if (syncAgain) { syncAgain = false; syncNow(); }
+}
+window.syncNow = syncNow;
+function scheduleSync() {
+  if (!canSync()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 1500);
+  setSyncState(syncState === 'syncing' ? 'syncing' : 'idle');
+}
+/* Re-draw the page after new data arrived, unless the user is typing. */
+function softRender() {
+  const a = document.activeElement;
+  const typing = a && /INPUT|TEXTAREA|SELECT/.test(a.tagName) && a.closest('main');
+  if (typing || /^#\/(doc\/(new|edit)|settings)/.test(location.hash)) { setSyncState(syncState); return; }
+  render();
+}
+
+async function loadProfile(user) {
+  let cached = null;
+  try { cached = JSON.parse(lsGet(ME_KEY) || 'null'); } catch (e) {}
+  try {
+    const { data, error } = await sb.from('profiles').select('id,email,name,role').eq('id', user.id).maybeSingle();
+    if (error) throw new Error(error.message);
+    me = data || { id: user.id, email: user.email, name: '', role: 'pending' };
+    lsSet(ME_KEY, JSON.stringify(me));
+  } catch (e) {
+    me = cached && cached.id === user.id ? cached : { id: user.id, email: user.email, name: '', role: 'pending', unknown: true };
+  }
+  role = ['admin', 'office', 'engineer'].includes(me.role) ? me.role : null;
+}
+
+async function startCloud() {
+  try {
+    const { data } = await sb.auth.getSession();
+    session = data ? data.session : null;
+  } catch (e) { session = null; }
+  if (!session) {
+    // Offline with a saved account: keep working on this device until the internet is back.
+    let cached = null;
+    try { cached = JSON.parse(lsGet(ME_KEY) || 'null'); } catch (e) {}
+    if (cached && navigator.onLine === false && ['admin', 'office', 'engineer'].includes(cached.role)) { me = cached; role = cached.role; }
+  } else {
+    await loadProfile(session.user);
+  }
+  if (/access_token|error_description|type=recovery/.test(location.hash)) location.hash = '#/';
+  cloudReady = true;
+  render();
+  syncNow();
+  sb.auth.onAuthStateChange((evt, s) => {
+    if (evt === 'PASSWORD_RECOVERY') { session = s; recovery = true; render(); }
+    else if (evt === 'TOKEN_REFRESHED' || evt === 'SIGNED_IN') { session = s; }
+  });
+  window.addEventListener('online', () => syncNow());
+  window.addEventListener('offline', () => setSyncState('offline'));
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+  setInterval(() => syncNow(), 60000);
+}
 
 /* ---------- Helpers ---------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -158,7 +388,8 @@ function nextNo(kind) {
 
 /* Activity log: who did what, and when. */
 function log(action, detail) {
-  db.log.unshift({ id: uid(), at: new Date().toISOString(), user: ROLES[role] ? ROLES[role].label : '', action, detail: detail || '' });
+  const who = cloud && me ? (me.name || me.email || '') : (ROLES[role] ? ROLES[role].label : '');
+  db.log.unshift({ id: uid(), at: new Date().toISOString(), user: who, action, detail: detail || '' });
   if (db.log.length > 2000) db.log.length = 2000;
 }
 
@@ -353,11 +584,16 @@ function banners() {
   if (!storageOK) {
     out += `<div class="banner bad no-print"><b>${t('This window cannot save your data.')}</b> ${t('Download the file and open it in Chrome so your invoices and khata are kept.')}</div>`;
   }
+  if (cloud && role === 'admin' && pendingUsers > 0) {
+    out += `<div class="banner no-print"><span>👤 ${t('{n} new account(s) waiting for your approval.', { n: pendingUsers })}</span>
+      <a class="btn primary small" href="#/users">${t('Open Users')}</a></div>`;
+  }
   if (can(BIZ) && storageOK) {
     const s = db.settings;
     const since = daysSince(s.lastBackup || s.firstUse);
     const hasData = db.docs.length || db.parties.length || db.products.length || db.expenses.length;
-    if (hasData && since >= 7 && s.backupSnooze !== today()) {
+    // With online sync the data is also on the server, so remind monthly instead of weekly.
+    if (hasData && since >= (cloud ? 30 : 7) && s.backupSnooze !== today()) {
       out += `<div class="banner no-print">
         <span>🔔 <b>${t('Weekly backup reminder:')}</b> ${s.lastBackup ? t('last backup was {n} days ago.', { n: since }) : t('you have not downloaded a backup yet.')}
         ${t('Your data is saved on this device, but a backup keeps it safe if the phone is lost or the browser is cleared.')}</span>
@@ -373,10 +609,15 @@ window.snoozeBackup = () => { db.settings.backupSnooze = today(); save(); render
 function render() {
   applyLang();
   const app = $('#app');
-  if (!role || !ROLES[role]) { app.innerHTML = loginView(); bindLogin(); return; }
+  if (cloud) {
+    if (!cloudReady) { app.innerHTML = `<div class="login"><div class="card" style="text-align:center">${t('Loading…')}</div></div>`; return; }
+    if (recovery) { app.innerHTML = recoveryView(); return; }
+    if (!session && !role) { app.innerHTML = cloudLoginView(); bindCloudLogin(); return; }
+    if (!role) { app.innerHTML = waitingView(); return; }
+  } else if (!role || !ROLES[role]) { app.innerHTML = loginView(); bindLogin(); return; }
 
   const hash = location.hash || '';
-  const allowed = NAV.filter((n) => can(n.roles));
+  const allowed = NAV.filter((n) => can(n.roles) && (!n.cloudOnly || cloud));
   if (!hash || hash === '#/') { location.hash = allowed[0].href; return; }
 
   const parts = hash.replace(/^#\//, '').split('/');
@@ -396,7 +637,8 @@ function render() {
     <div class="topbar">
       <button class="menu-btn small" onclick="toggleMenu()" aria-label="${t('Menu')}">☰</button>
       <div class="title">${h(db.settings.company)}</div>
-      <div class="who">${h(t(ROLES[role].label))}</div>
+      <div class="who">${cloud && me ? h(me.name || me.email) + ' · ' : ''}${h(t(ROLES[role].label))}</div>
+      ${syncBadge()}
       ${installEvt ? `<button class="small" onclick="installApp()">⬇ ${t('Install app')}</button>` : ''}
       <button class="small" onclick="toggleLang()">${lang === 'ur' ? 'English' : 'اردو'}</button>
       <button class="small" onclick="logout()">${t('Log out')}</button>
@@ -428,6 +670,7 @@ function route(p) {
     case 'reports':   return can(BIZ) ? reportsView() : denied();
     case 'calc':      return can(['admin', 'engineer']) ? calcView(a || 'concrete') : denied();
     case 'log':       return can(['admin']) ? logView() : denied();
+    case 'users':     return cloud && can(['admin']) ? usersView() : denied();
     case 'settings':  return can(['admin']) ? settingsView() : denied();
     default:          return notFound();
   }
@@ -437,11 +680,29 @@ function afterRender(p) {
   if (p[0] === 'doc' && p[1] !== 'view' && $('#docForm')) bindDocEdit();
   if (p[0] === 'calc') bindCalc();
   if (p[0] === 'settings' && can(['admin'])) bindSettings();
+  if (p[0] === 'users' && cloud && can(['admin'])) loadUsers();
 }
 
 window.toggleMenu = () => $('#side').classList.toggle('open');
 window.closeMenu = () => { const s = $('#side'); if (s) s.classList.remove('open'); };
-window.logout = () => { role = null; try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {} location.hash = ''; render(); };
+window.logout = async () => {
+  if (cloud) {
+    if (canSync()) await syncNow();
+    const waiting = canSync() ? pendingChanges().length : 0;
+    if (waiting && !confirm(t('{n} changes are not sent to the server yet (no internet?). If you log out now they will be lost. Log out anyway?', { n: waiting }))) return;
+    try { await sb.auth.signOut(); } catch (e) {}
+    // Remove this account's business data from the device.
+    lsDel(ME_KEY); lsDel(SYNC_KEY); lsDel(KEY);
+    try { Object.keys(localStorage).filter((k) => k.startsWith(DRAFT_PREFIX)).forEach(lsDel); } catch (e) {}
+    db = load(); _alloc = null;
+    syncMeta = { cursor: '', hashes: {} };
+    me = null; session = null; role = null; pendingUsers = 0;
+    location.hash = '';
+    render();
+    return;
+  }
+  role = null; try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {} location.hash = ''; render();
+};
 window.go = (href) => { if (location.hash === href) render(); else location.hash = href; };
 
 /* ---------- Login ---------- */
@@ -485,6 +746,161 @@ function bindLogin() {
   };
   $('#pin').focus();
 }
+
+/* ---------- Online login screens ---------- */
+let authTab = 'login';
+const langBtn = () => `<div style="text-align:end;margin-bottom:8px"><button class="small" onclick="toggleLang()">${lang === 'ur' ? 'English' : 'اردو'}</button></div>`;
+const authErr = (m) => {
+  if (/invalid login credentials/i.test(m)) return t('Wrong email or password.');
+  if (/already registered|already exists/i.test(m)) return t('An account with this email already exists. Please log in.');
+  if (/password should be at least|weak password/i.test(m)) return t('Password must be at least 6 characters.');
+  if (/email not confirmed/i.test(m)) return t('Please confirm your email first (check your inbox), then log in.');
+  if (/fetch|network/i.test(m)) return t('No internet connection. Please try again.');
+  return m;
+};
+function cloudLoginView() {
+  const s = db.settings;
+  const tab = (k, l) => `<button type="button" class="${authTab === k ? 'on' : ''}" onclick="authTab='${k}'; render()">${t(l)}</button>`;
+  return `
+  <div class="login">
+    ${langBtn()}
+    <div class="card">
+      ${s.logo ? `<div style="text-align:center;margin-bottom:8px"><img src="${h(s.logo)}" alt="" style="max-height:80px;max-width:100%"></div>` : ''}
+      <h1>${h(s.company)}</h1>
+      <div class="role-pick">${tab('login', 'Log in')}${tab('signup', 'New account')}${tab('forgot', 'Forgot password')}</div>
+      <form id="authForm">
+        ${authTab === 'signup' ? `<div class="field"><label for="au-name">${t('Your name')}</label><input id="au-name" required autocomplete="name"></div>` : ''}
+        <div class="field"><label for="au-email">${t('Email')}</label><input id="au-email" type="email" required autocomplete="email" dir="ltr"></div>
+        ${authTab !== 'forgot' ? `<div class="field"><label for="au-pass">${t('Password')}</label><input id="au-pass" type="password" required minlength="6" autocomplete="${authTab === 'signup' ? 'new-password' : 'current-password'}" dir="ltr"></div>` : ''}
+        <div class="error" id="authErr"></div>
+        <div class="note" id="authMsg" style="margin:0 0 10px"></div>
+        <button class="primary" style="width:100%">${t(authTab === 'signup' ? 'Create account' : authTab === 'forgot' ? 'Send reset link' : 'Log in')}</button>
+      </form>
+      ${authTab === 'signup' ? `<p class="note" style="text-align:start">${t('After you create an account, the Admin must approve it and choose your role before you can use the app.')}</p>` : ''}
+    </div>
+  </div>`;
+}
+function bindCloudLogin() {
+  const f = $('#authForm');
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = $('button.primary', f);
+    btn.disabled = true;
+    $('#authErr').textContent = ''; $('#authMsg').textContent = '';
+    const email = $('#au-email').value.trim();
+    const pass = $('#au-pass') ? $('#au-pass').value : '';
+    try {
+      if (authTab === 'login') {
+        const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
+        if (error) throw error;
+        session = data.session;
+        await loadProfile(data.user);
+        log('Logged in', me.email); saveLocal();
+        location.hash = '';
+        render(); syncNow();
+      } else if (authTab === 'signup') {
+        const name = $('#au-name').value.trim();
+        const { data, error } = await sb.auth.signUp({ email, password: pass, options: { data: { name }, emailRedirectTo: location.href.split('#')[0] } });
+        if (error) throw error;
+        if (data.session) { session = data.session; await loadProfile(data.user); location.hash = ''; render(); syncNow(); }
+        else { $('#authMsg').textContent = t('Account created. Check your email and click the confirmation link, then log in here.'); authTab = 'login'; }
+      } else {
+        const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo: location.href.split('#')[0] });
+        if (error) throw error;
+        $('#authMsg').textContent = t('If this email has an account, a reset link has been sent. Open it on this device.');
+      }
+    } catch (er) {
+      $('#authErr').textContent = authErr(er.message || String(er));
+    }
+    btn.disabled = false;
+  };
+}
+function waitingView() {
+  const blocked = me && me.role === 'blocked';
+  return `
+  <div class="login">
+    ${langBtn()}
+    <div class="card" style="text-align:center">
+      <h1>${h(db.settings.company)}</h1>
+      <p style="font-size:40px;margin:8px 0">${blocked ? '⛔' : '⏳'}</p>
+      <p><b>${h(me ? me.name || me.email : '')}</b></p>
+      <p>${t(blocked ? 'Your access has been turned off. Please contact the Admin.' : 'Your account is waiting for the Admin to approve it and choose your role.')}</p>
+      <div class="actions" style="justify-content:center">
+        <button class="primary" onclick="recheckRole()">${t('Check again')}</button>
+        <button onclick="logout()">${t('Log out')}</button>
+      </div>
+    </div>
+  </div>`;
+}
+window.recheckRole = async () => { if (session) { await loadProfile(session.user); render(); syncNow(); } };
+function recoveryView() {
+  return `
+  <div class="login">
+    <div class="card">
+      <h1>${t('Set a new password')}</h1>
+      <form id="recForm" onsubmit="setNewPassword(event)">
+        <div class="field"><label for="rec-pass">${t('New password')}</label><input id="rec-pass" type="password" minlength="6" required autocomplete="new-password" dir="ltr"></div>
+        <div class="error" id="recErr"></div>
+        <button class="primary" style="width:100%">${t('Save password')}</button>
+      </form>
+    </div>
+  </div>`;
+}
+window.setNewPassword = async (e) => {
+  e.preventDefault();
+  const { error } = await sb.auth.updateUser({ password: $('#rec-pass').value });
+  if (error) { $('#recErr').textContent = authErr(error.message); return; }
+  recovery = false;
+  if (session) await loadProfile(session.user);
+  alert(t('Password changed.'));
+  location.hash = '';
+  render(); syncNow();
+};
+
+/* ---------- Users (admin, online mode) ---------- */
+let usersList = null;
+function usersView() {
+  return `
+  <div class="head"><h1>${t('Users')}</h1><button onclick="loadUsers()">⟳ ${t('Refresh')}</button></div>
+  <div class="card">
+    <p class="note" style="margin-top:0">${t('To add a person: send them the app link. They tap "New account", and then you choose their role here.')}</p>
+    <ul class="note">
+      <li><b>${t('Admin')}</b> – ${t('everything, including users and settings')}</li>
+      <li><b>${t('Office / Accounts')}</b> – ${t('invoices, khata, stock, expenses and reports')}</li>
+      <li><b>${t('Engineer')}</b> – ${t('calculator only; no business data reaches their phone')}</li>
+      <li><b>${t('Blocked')}</b> – ${t('cannot use the app')}</li>
+    </ul>
+    <div id="usersBox">${usersList ? usersTable() : `<div class="empty">${t('Loading…')}</div>`}</div>
+  </div>`;
+}
+function usersTable() {
+  if (!usersList.length) return `<div class="empty">${t('No users found.')}</div>`;
+  const roles = { pending: 'Waiting for approval', admin: 'Admin', office: 'Office / Accounts', engineer: 'Engineer', blocked: 'Blocked' };
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>${t('Name')}</th><th>${t('Email')}</th><th>${t('Role')}</th></tr></thead>
+    <tbody>${usersList.map((u) => `<tr>
+      <td>${h(u.name)}${me && u.id === me.id ? ` <span class="tag">${t('You')}</span>` : ''}</td>
+      <td dir="ltr" style="text-align:start">${h(u.email)}</td>
+      <td><select onchange="setUserRole('${u.id}', this.value)" ${me && u.id === me.id ? 'disabled' : ''} class="${u.role === 'pending' ? 'pending' : ''}">
+        ${Object.entries(roles).map(([v, l]) => `<option value="${v}" ${u.role === v ? 'selected' : ''}>${t(l)}</option>`).join('')}
+      </select></td>
+    </tr>`).join('')}</tbody></table></div>`;
+}
+window.loadUsers = async () => {
+  const { data, error } = await sb.from('profiles').select('id,email,name,role,created_at').order('created_at', { ascending: true });
+  const box = $('#usersBox');
+  if (error) { if (box) box.innerHTML = `<div class="error">${h(authErr(error.message))}</div>`; return; }
+  usersList = data || [];
+  pendingUsers = usersList.filter((u) => u.role === 'pending').length;
+  if (box) box.innerHTML = usersTable();
+};
+window.setUserRole = async (id, newRole) => {
+  const u = (usersList || []).find((x) => x.id === id);
+  const { error } = await sb.from('profiles').update({ role: newRole }).eq('id', id);
+  if (error) { alert(authErr(error.message)); }
+  else { log('Changed user role', `${u ? u.name || u.email : id} → ${newRole}`); save(); }
+  loadUsers();
+};
 
 /* ---------- Dashboard ---------- */
 function dashView() {
@@ -1623,14 +2039,25 @@ function settingsView() {
     <label>${t('Preview')}</label>
     <div class="doc preview" id="s-preview"></div>
 
-    <h2 style="margin-top:16px">${t('Login PINs')}</h2>
+    ${cloud ? '' : `<h2 style="margin-top:16px">${t('Login PINs')}</h2>
     <div class="row">
       <div class="field"><label for="s-pin-admin">${t('Admin PIN (everything)')}</label><input id="s-pin-admin" value="${h(s.pins.admin)}" required></div>
       <div class="field"><label for="s-pin-office">${t('Office PIN (business, stock & khata)')}</label><input id="s-pin-office" value="${h(s.pins.office)}" required></div>
       <div class="field"><label for="s-pin-engineer">${t('Engineer PIN (calculator only)')}</label><input id="s-pin-engineer" value="${h(s.pins.engineer)}" required></div>
-    </div>
+    </div>`}
     <button class="primary">${t('Save settings')}</button>
   </form>
+
+  ${cloud ? `<div class="card">
+    <h2>${t('My account & sync')}</h2>
+    <p><b>${t('Logged in as:')}</b> <span dir="ltr">${h(me ? me.email : '')}</span></p>
+    <p><b>${t('Online sync:')}</b> ${syncBadge()} ${lastSynced ? `<span class="muted">${t('Last synced at {time}', { time: lastSynced })}</span>` : ''}</p>
+    <p class="note">${t('Your invoices, khata and stock are saved on this device and on the online server, so they show on your laptop and mobile. Without internet the app keeps working and sends the changes later.')}</p>
+    <form class="row" onsubmit="changePassword(event)">
+      <div><label for="cp-pass">${t('New password')}</label><input id="cp-pass" type="password" minlength="6" required autocomplete="new-password" dir="ltr"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Change password')}</button></div>
+    </form>
+  </div>` : ''}
 
   <div class="card">
     <h2>${t('Backup')}</h2>
@@ -1707,11 +2134,19 @@ function bindSettings() {
 window.saveSettings = (e) => {
   e.preventDefault();
   const s = readSettingsForm();
-  s.pins = { admin: $('#s-pin-admin').value.trim(), office: $('#s-pin-office').value.trim(), engineer: $('#s-pin-engineer').value.trim() };
+  if (!cloud) s.pins = { admin: $('#s-pin-admin').value.trim(), office: $('#s-pin-office').value.trim(), engineer: $('#s-pin-engineer').value.trim() };
   const pinsChanged = JSON.stringify(s.pins) !== JSON.stringify(db.settings.pins);
   db.settings = s;
   log('Changed settings', pinsChanged ? 'PINs changed' : '');
   save(); render(); alert(t('Settings saved.'));
+};
+window.changePassword = async (e) => {
+  e.preventDefault();
+  const { error } = await sb.auth.updateUser({ password: $('#cp-pass').value });
+  if (error) { alert(authErr(error.message)); return; }
+  log('Changed password', ''); save();
+  alert(t('Password changed.'));
+  render();
 };
 window.exportData = () => {
   db.settings.lastBackup = today();
@@ -1733,7 +2168,7 @@ window.importData = (input) => {
     try {
       const d = JSON.parse(reader.result);
       if (!d || !Array.isArray(d.docs) || !Array.isArray(d.parties)) throw new Error(t('Not a valid backup file'));
-      if (!confirm(t('Replace all current data with this backup?'))) return;
+      if (!confirm(t(cloud ? 'Replace all current data with this backup? With online sync this changes the data on ALL devices.' : 'Replace all current data with this backup?'))) return;
       localStorage.setItem(KEY, JSON.stringify(d));
       db = load(); _alloc = null;
       log('Restored backup', file.name); save();
@@ -1743,7 +2178,7 @@ window.importData = (input) => {
   reader.readAsText(file);
 };
 window.resetData = () => {
-  if (!confirm(t('Delete ALL data on this device? Download a backup first!'))) return;
+  if (!confirm(t(cloud ? 'Delete ALL data? With online sync this deletes it on ALL devices. Download a backup first!' : 'Delete ALL data on this device? Download a backup first!'))) return;
   if (prompt(t('Type DELETE to confirm')) !== 'DELETE') return;
   db = structuredClone(DEFAULT_DB); db.settings.firstUse = today();
   log('Deleted all data', '');
@@ -1784,3 +2219,4 @@ if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
 window.t = t;
 window.addEventListener('hashchange', render);
 render();
+if (cloud) startCloud();

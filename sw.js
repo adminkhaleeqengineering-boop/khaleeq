@@ -1,7 +1,7 @@
 /* Offline support: keep a copy of the app so it opens without internet.
  * Network first (so updates arrive quickly), cache as fallback. */
-const CACHE = 'khaleeq-v4';
-const FILES = ['./', './index.html', './app.js', './i18n.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
+const CACHE = 'khaleeq-v5';
+const FILES = ['./', './index.html', './app.js', './i18n.js', './vendor/supabase.js', './styles.css', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));

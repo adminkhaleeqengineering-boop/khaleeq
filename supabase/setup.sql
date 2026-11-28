@@ -112,4 +112,11 @@ create policy "records: staff update" on public.records
 
 -- No one deletes rows directly; deletes are marked with deleted = true.
 
+-- 3. Let the app (logged-in users) reach these tables. The security rules above
+--    still decide what each person can see. Newer Supabase projects need this.
+grant usage on schema public to anon, authenticated;
+grant select, update on public.profiles to authenticated;
+grant select, insert, update on public.records to authenticated;
+grant execute on function public.my_role() to authenticated;
+
 select 'Setup complete ✔' as result;

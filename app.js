@@ -325,11 +325,12 @@ async function loadProfile(user) {
   try {
     const { data, error } = await sb.from('profiles').select('id,email,name,role').eq('id', user.id).maybeSingle();
     if (error) throw new Error(error.message);
-    me = data || { id: user.id, email: user.email, name: '', role: 'pending' };
+    me = data || { id: user.id, email: user.email, name: '', role: 'pending', err: 'No profile found for this account (database setup not run when the account was made?)' };
     lsSet(ME_KEY, JSON.stringify(me));
   } catch (e) {
-    me = cached && cached.id === user.id ? cached : { id: user.id, email: user.email, name: '', role: 'pending', unknown: true };
+    me = cached && cached.id === user.id ? cached : { id: user.id, email: user.email, name: '', role: 'pending', unknown: true, err: e.message };
   }
+  if (me && !me.err && !me.name && me.role === 'pending' && me.unknown === undefined) me.missing = true;
   role = ['admin', 'office', 'engineer'].includes(me.role) ? me.role : null;
 }
 
@@ -825,6 +826,7 @@ function waitingView() {
       <p style="font-size:40px;margin:8px 0">${blocked ? '⛔' : '⏳'}</p>
       <p><b>${h(me ? me.name || me.email : '')}</b></p>
       <p>${t(blocked ? 'Your access has been turned off. Please contact the Admin.' : 'Your account is waiting for the Admin to approve it and choose your role.')}</p>
+      ${me && me.err ? `<p class="error" dir="ltr" style="text-align:start;font-size:13px;background:#fee2e2;padding:8px;border-radius:8px">⚠ ${h(me.err)}</p>` : ''}
       <div class="actions" style="justify-content:center">
         <button class="primary" onclick="recheckRole()">${t('Check again')}</button>
         <button onclick="logout()">${t('Log out')}</button>

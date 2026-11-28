@@ -1,13 +1,36 @@
 /* Khaleeq Engineering business app
- * Quotes, estimates, invoices, sales, purchases, inventory, customer & dealer
- * khata, and an engineer calculator. Data is saved in this browser
- * (localStorage) automatically after every change.
+ * Quotes, estimates, invoices, sales, purchases, inventory, expenses, reports,
+ * customer & dealer khata, activity log and an engineer calculator.
+ * Data is saved in this browser (localStorage) automatically after every change.
+ * UI language: English or Urdu (see i18n.js).
  */
 'use strict';
 
 const KEY = 'khaleeq-db-v1';
 const SESSION_KEY = 'khaleeq-role';
 const DRAFT_PREFIX = 'khaleeq-draft-';
+const LANG_KEY = 'khaleeq-lang';
+
+/* ---------- Small storage helpers ---------- */
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
+
+/* ---------- Language ---------- */
+let lang = lsGet(LANG_KEY) === 'ur' ? 'ur' : 'en';
+const UR = (typeof window !== 'undefined' && window.UR_TEXT) || {};
+function tr(l, s, vars) {
+  let out = (l === 'ur' && UR[s]) || s;
+  if (vars) for (const k in vars) out = out.split('{' + k + '}').join(vars[k]);
+  return out;
+}
+const t = (s, vars) => tr(lang, s, vars);                       // app language
+const dt = (s, vars) => tr(db.settings.docLang || 'en', s, vars); // printed document language
+function applyLang() {
+  document.documentElement.lang = lang;
+  document.documentElement.dir = lang === 'ur' ? 'rtl' : 'ltr';
+}
+window.toggleLang = () => { lang = lang === 'ur' ? 'en' : 'ur'; lsSet(LANG_KEY, lang); applyLang(); render(); };
 
 const DEFAULT_DB = {
   settings: {
@@ -22,21 +45,25 @@ const DEFAULT_DB = {
     terms: 'Prices valid for 15 days.\nPayment due within 30 days of invoice.',
     bank: '',
     footer: 'Thank you for your business!',
-    logo: '',          // data URL of the uploaded logo
-    logoSize: 70,      // logo height in pixels on documents
-    showName: true,    // show company name next to the logo
-    showSign: true,    // show signature lines
-    color: '#1f4e79',  // document colour
+    logo: '',
+    logoSize: 70,
+    showName: true,
+    showSign: true,
+    showWords: true,
+    color: '#1f4e79',
+    docLang: 'en',
     pins: { admin: '1234', office: '1111', engineer: '2222' },
     firstUse: '',
     lastBackup: '',
     backupSnooze: '',
   },
   parties: [],   // {id, type:'customer'|'dealer', name, phone, address, opening}
-  docs: [],      // {id, kind, no, date, partyId, items:[{desc,qty,unit,rate,productId}], discount, taxPct, paid, notes}
-  entries: [],   // {id, partyId, date, kind:'pay'|'charge', amount, note}
+  docs: [],      // {id, kind, no, date, partyId, items:[{desc,qty,unit,rate,productId}], discount, taxPct, paid, notes, status}
+  entries: [],   // {id, partyId, date, kind:'pay'|'charge', amount, note, docId}
   products: [],  // {id, name, unit, salePrice, costPrice, opening, lowAt}
   stockAdj: [],  // {id, productId, date, qty, note}
+  expenses: [],  // {id, date, category, amount, note}
+  log: [],       // {id, at, user, action, detail}
   counters: {},
 };
 
@@ -53,6 +80,8 @@ const KINDS = {
   sale:     { label: 'Sale',      plural: 'Sales',      prefix: 'SL',  party: 'customer', ledger: true,  stock: -1 },
   purchase: { label: 'Purchase',  plural: 'Purchases',  prefix: 'PUR', party: 'dealer',   ledger: true,  stock: 1 },
 };
+const QUOTE_STATUS = { pending: 'Pending', accepted: 'Accepted', rejected: 'Rejected' };
+const EXPENSE_CATS = ['Rent', 'Salary', 'Fuel / Petrol', 'Electricity', 'Gas', 'Water', 'Internet / Phone', 'Transport', 'Food', 'Repair & Maintenance', 'Tools', 'Tax / Fees', 'Other'];
 
 const BIZ = ['admin', 'office'];
 const NAV = [
@@ -65,7 +94,10 @@ const NAV = [
   { href: '#/inventory',         label: 'Inventory / Stock',   roles: BIZ },
   { href: '#/parties/customer',  label: 'Customer Khata',      roles: BIZ },
   { href: '#/parties/dealer',    label: 'Dealer Khata',        roles: BIZ },
+  { href: '#/expenses',          label: 'Expenses',            roles: BIZ },
+  { href: '#/reports',           label: 'Reports & Profit',    roles: BIZ },
   { href: '#/calc',              label: 'Engineer Calculator', roles: ['admin', 'engineer'] },
+  { href: '#/log',               label: 'Activity Log',        roles: ['admin'] },
   { href: '#/settings',          label: 'Settings & Backup',   roles: ['admin'] },
 ];
 
@@ -81,16 +113,18 @@ function load() {
   const out = { ...base, ...d,
     settings: { ...base.settings, ...(d.settings || {}),
       pins: { ...base.settings.pins, ...((d.settings || {}).pins || {}) } } };
-  ['parties', 'docs', 'entries', 'products', 'stockAdj'].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
+  ['parties', 'docs', 'entries', 'products', 'stockAdj', 'expenses', 'log'].forEach((k) => { if (!Array.isArray(out[k])) out[k] = []; });
+  if (!out.counters || typeof out.counters !== 'object') out.counters = {};
   if (!out.settings.firstUse) out.settings.firstUse = new Date().toISOString().slice(0, 10);
   return out;
 }
 let db = load();
+let _alloc = null; // cache of payment allocations, cleared on every save
 function save() {
+  _alloc = null;
   try { localStorage.setItem(KEY, JSON.stringify(db)); }
-  catch (e) { if (storageOK) alert('Could not save data on this device (storage full?). Please download a backup from Settings.'); }
+  catch (e) { if (storageOK) alert(t('Could not save data on this device (storage full?). Please download a backup from Settings.')); }
 }
-// Ask the browser not to clear our data when space is low.
 try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {}); } catch (e) {}
 
 let role = null;
@@ -106,21 +140,52 @@ const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<'
 const fmt = (n, d = 2) => (Math.round(num(n) * 10 ** d) / 10 ** d).toLocaleString('en-PK', { maximumFractionDigits: d });
 const rs = (n) => (db.settings.currency || 'Rs') + ' ' + fmt(n, 2);
 const fdate = (d) => { if (!d) return ''; const [y, m, dd] = d.split('-'); return `${dd}-${m}-${y}`; };
+const ftime = (iso) => { try { const x = new Date(iso); return `${fdate(iso.slice(0, 10))} ${String(x.getHours()).padStart(2, '0')}:${String(x.getMinutes()).padStart(2, '0')}`; } catch (e) { return iso; } };
 const daysSince = (d) => d ? Math.floor((Date.parse(today()) - Date.parse(d)) / 864e5) : Infinity;
+const monthStart = () => today().slice(0, 8) + '01';
 const party = (id) => db.parties.find((p) => p.id === id);
 const product = (id) => db.products.find((p) => p.id === id);
 const findProduct = (name) => { const n = String(name || '').trim().toLowerCase(); return n ? db.products.find((p) => p.name.toLowerCase() === n) : null; };
 const can = (roles) => roles.includes(role);
 const safeColor = (c) => /^#[0-9a-f]{6}$/i.test(c || '') ? c : '#1f4e79';
 const clampLogo = (n) => Math.min(250, Math.max(20, num(n) || 70));
-const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
-const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
-const lsDel = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
+const byDate = (a, b) => (a.date || '').localeCompare(b.date || '') || String(a.id || '').localeCompare(String(b.id || ''));
 
 function nextNo(kind) {
   db.counters[kind] = (db.counters[kind] || 0) + 1;
   return `${KINDS[kind].prefix}-${String(db.counters[kind]).padStart(4, '0')}`;
 }
+
+/* Activity log: who did what, and when. */
+function log(action, detail) {
+  db.log.unshift({ id: uid(), at: new Date().toISOString(), user: ROLES[role] ? ROLES[role].label : '', action, detail: detail || '' });
+  if (db.log.length > 2000) db.log.length = 2000;
+}
+
+/* Amount in words, Pakistani style (thousand, lakh, crore). */
+function inWords(n) {
+  n = Math.floor(Math.abs(num(n)));
+  if (n === 0) return 'Zero';
+  const a = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen',
+    'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
+  const b = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+  const two = (x) => x < 20 ? a[x] : b[Math.floor(x / 10)] + (x % 10 ? ' ' + a[x % 10] : '');
+  const three = (x) => (x >= 100 ? a[Math.floor(x / 100)] + ' Hundred' + (x % 100 ? ' ' : '') : '') + (x % 100 ? two(x % 100) : '');
+  const out = [];
+  const crore = Math.floor(n / 1e7); n %= 1e7;
+  const lakh = Math.floor(n / 1e5); n %= 1e5;
+  const th = Math.floor(n / 1000); n %= 1000;
+  if (crore) out.push(inWords(crore) + ' Crore');
+  if (lakh) out.push(two(lakh) + ' Lakh');
+  if (th) out.push(two(th) + ' Thousand');
+  if (n) out.push(three(n));
+  return out.join(' ');
+}
+const amountWords = (n) => {
+  const whole = Math.floor(Math.abs(num(n)));
+  const paisa = Math.round((Math.abs(num(n)) - whole) * 100);
+  return `Rupees ${inWords(whole)}${paisa ? ` and ${inWords(paisa)} Paisa` : ''} Only`;
+};
 
 function docTotals(d) {
   const sub = (d.items || []).reduce((s, it) => s + num(it.qty) * num(it.rate), 0);
@@ -131,21 +196,77 @@ function docTotals(d) {
   return { sub, discount, tax, total, paid, due: total - paid };
 }
 
+/* ---------- Payments: link khata payments to invoices ----------
+ * Payments recorded for a specific document go to that document first.
+ * Any other payment pays the oldest open bill first (opening balance,
+ * manual charges and documents, by date). */
+function allocations() {
+  if (_alloc) return _alloc;
+  const map = {};
+  db.parties.forEach((p) => {
+    const kinds = p.type === 'customer' ? ['invoice', 'sale'] : ['purchase'];
+    const docs = db.docs.filter((d) => d.partyId === p.id && kinds.includes(d.kind)).sort(byDate);
+    const due = {};
+    docs.forEach((d) => { due[d.id] = Math.max(0, docTotals(d).due); map[d.id] = 0; });
+    let pool = num(p.opening) < 0 ? -num(p.opening) : 0;
+    db.entries.filter((e) => e.partyId === p.id && e.kind === 'pay').forEach((e) => {
+      let amt = num(e.amount);
+      if (e.docId && due[e.docId] !== undefined) {
+        const use = Math.min(amt, due[e.docId]);
+        due[e.docId] -= use; map[e.docId] += use; amt -= use;
+      }
+      pool += amt;
+    });
+    const debts = [];
+    if (num(p.opening) > 0) debts.push({ date: '', amt: num(p.opening) });
+    db.entries.filter((e) => e.partyId === p.id && e.kind === 'charge').forEach((e) => debts.push({ date: e.date, id: '', amt: num(e.amount) }));
+    docs.forEach((d) => debts.push({ date: d.date, id: d.id, doc: true }));
+    debts.sort((x, y) => (x.date || '').localeCompare(y.date || ''));
+    for (const x of debts) {
+      if (pool <= 0.004) break;
+      const need = x.doc ? due[x.id] : x.amt;
+      const use = Math.min(pool, need);
+      pool -= use;
+      if (x.doc) { due[x.id] -= use; map[x.id] += use; }
+    }
+  });
+  _alloc = map;
+  return map;
+}
+/* Payment state of a document, including later khata payments. */
+function payInfo(d) {
+  const tt = docTotals(d);
+  if (!KINDS[d.kind].ledger) return { ...tt, later: 0, received: 0, status: '' };
+  const later = allocations()[d.id] || 0;
+  const received = tt.paid + later;
+  const due = tt.total - received;
+  const status = due <= 0.004 ? 'paid' : received > 0.004 ? 'partial' : 'unpaid';
+  return { ...tt, later, received, due, status };
+}
+const statusTag = (st) => st === 'paid' ? `<span class="tag green">${t('Paid')}</span>`
+  : st === 'partial' ? `<span class="tag amber">${t('Partly paid')}</span>`
+  : st === 'unpaid' ? `<span class="tag red">${t('Unpaid')}</span>` : '';
+const quoteTag = (d) => {
+  const st = d.status || 'pending';
+  const cls = st === 'accepted' ? 'green' : st === 'rejected' ? 'red' : 'amber';
+  return `<span class="tag ${cls}">${t(QUOTE_STATUS[st])}</span>`;
+};
+
 /* ---------- Inventory maths ---------- */
 function stockMoves(pr) {
   const rows = [];
-  if (num(pr.opening)) rows.push({ date: '', desc: 'Opening stock', qty: num(pr.opening) });
+  if (num(pr.opening)) rows.push({ date: '', desc: t('Opening stock'), qty: num(pr.opening) });
   db.docs.forEach((d) => {
     const sign = KINDS[d.kind].stock;
     if (!sign) return;
     (d.items || []).forEach((it) => {
       if (it.productId === pr.id && num(it.qty)) {
-        rows.push({ date: d.date, desc: `${KINDS[d.kind].label} ${d.no}`, qty: sign * num(it.qty), link: `#/doc/view/${d.id}` });
+        rows.push({ date: d.date, desc: `${t(KINDS[d.kind].label)} ${d.no}`, qty: sign * num(it.qty), link: `#/doc/view/${d.id}` });
       }
     });
   });
   db.stockAdj.filter((a) => a.productId === pr.id).forEach((a) => {
-    rows.push({ date: a.date, desc: 'Stock adjustment' + (a.note ? ` – ${a.note}` : ''), qty: num(a.qty), adjId: a.id });
+    rows.push({ date: a.date, desc: t('Stock adjustment') + (a.note ? ` – ${a.note}` : ''), qty: num(a.qty), adjId: a.id });
   });
   rows.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
   let bal = 0;
@@ -161,24 +282,25 @@ function ledger(p) {
   const rows = [];
   const isCust = p.type === 'customer';
   if (num(p.opening)) {
-    rows.push({ date: '', desc: 'Opening balance', dr: isCust ? num(p.opening) : 0, cr: isCust ? 0 : num(p.opening) });
+    rows.push({ date: '', desc: t('Opening balance'), dr: isCust ? num(p.opening) : 0, cr: isCust ? 0 : num(p.opening) });
   }
   db.docs.filter((d) => d.partyId === p.id && KINDS[d.kind].ledger).forEach((d) => {
-    const t = docTotals(d);
-    const label = `${KINDS[d.kind].label} ${d.no}`;
+    const tt = docTotals(d);
+    const label = `${t(KINDS[d.kind].label)} ${d.no}`;
     if (isCust) {
-      rows.push({ date: d.date, desc: label, dr: t.total, cr: 0, link: `#/doc/view/${d.id}` });
-      if (t.paid) rows.push({ date: d.date, desc: `Received with ${d.no}`, dr: 0, cr: t.paid, link: `#/doc/view/${d.id}` });
+      rows.push({ date: d.date, desc: label, dr: tt.total, cr: 0, link: `#/doc/view/${d.id}` });
+      if (tt.paid) rows.push({ date: d.date, desc: t('Received with {no}', { no: d.no }), dr: 0, cr: tt.paid, link: `#/doc/view/${d.id}` });
     } else {
-      rows.push({ date: d.date, desc: label, dr: 0, cr: t.total, link: `#/doc/view/${d.id}` });
-      if (t.paid) rows.push({ date: d.date, desc: `Paid with ${d.no}`, dr: t.paid, cr: 0, link: `#/doc/view/${d.id}` });
+      rows.push({ date: d.date, desc: label, dr: 0, cr: tt.total, link: `#/doc/view/${d.id}` });
+      if (tt.paid) rows.push({ date: d.date, desc: t('Paid with {no}', { no: d.no }), dr: tt.paid, cr: 0, link: `#/doc/view/${d.id}` });
     }
   });
   db.entries.filter((e) => e.partyId === p.id).forEach((e) => {
     const amt = num(e.amount);
     const isPay = e.kind === 'pay';
-    const desc = (isCust ? (isPay ? 'Payment received' : 'Amount charged') : (isPay ? 'Payment made' : 'Amount charged'))
-      + (e.note ? ` – ${e.note}` : '');
+    const linked = e.docId && db.docs.find((d) => d.id === e.docId);
+    const desc = t(isCust ? (isPay ? 'Payment received' : 'Amount charged') : (isPay ? 'Payment made' : 'Amount charged'))
+      + (linked ? ` (${linked.no})` : '') + (e.note ? ` – ${e.note}` : '');
     const dr = isCust ? (isPay ? 0 : amt) : (isPay ? amt : 0);
     const cr = isCust ? (isPay ? amt : 0) : (isPay ? 0 : amt);
     rows.push({ date: e.date, desc, dr, cr, entryId: e.id });
@@ -189,22 +311,58 @@ function ledger(p) {
   return { rows, balance: bal };
 }
 
+/* ---------- WhatsApp ---------- */
+function waNumber(phone) {
+  let d = String(phone || '').replace(/\D/g, '');
+  if (!d) return '';
+  if (d.startsWith('00')) d = d.slice(2);
+  if (d.startsWith('0')) d = '92' + d.slice(1);
+  else if (d.length === 10 && d.startsWith('3')) d = '92' + d;
+  return d;
+}
+const waLink = (phone, text) => `https://wa.me/${waNumber(phone)}?text=${encodeURIComponent(text)}`;
+
+function docWhatsAppText(d) {
+  const s = db.settings;
+  const p = party(d.partyId) || { name: '' };
+  const k = KINDS[d.kind];
+  const pi = payInfo(d);
+  const lines = [`*${s.company}*`, `${dt(k.label)} ${d.no} · ${fdate(d.date)}`, '', `${dt('Dear')} ${p.name},`];
+  d.items.forEach((it, i) => lines.push(`${i + 1}. ${it.desc} – ${fmt(it.qty)} ${it.unit || ''} × ${rs(it.rate)} = ${rs(num(it.qty) * num(it.rate))}`));
+  lines.push('');
+  if (pi.discount) lines.push(`${dt('Discount')}: ${rs(pi.discount)}`);
+  if (pi.tax) lines.push(`${dt('Tax')}: ${rs(pi.tax)}`);
+  lines.push(`*${dt('Total')}: ${rs(pi.total)}*`);
+  if (k.ledger) {
+    lines.push(`${dt(d.kind === 'purchase' ? 'Paid' : 'Received')}: ${rs(pi.received)}`);
+    lines.push(`*${dt('Remaining')}: ${rs(pi.due)}*`);
+  }
+  if (s.showWords) lines.push(`(${amountWords(pi.total)})`);
+  if (s.bank && d.kind !== 'purchase') lines.push('', s.bank);
+  lines.push('', s.footer || '', s.phone ? `📞 ${s.phone}` : '');
+  return lines.filter((x, i, arr) => !(x === '' && arr[i - 1] === '')).join('\n').trim();
+}
+
 /* ---------- App shell ---------- */
+let installEvt = null;
+window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvt = e; render(); });
+window.installApp = async () => { if (!installEvt) return; installEvt.prompt(); try { await installEvt.userChoice; } catch (e) {} installEvt = null; render(); };
+
 function banners() {
   let out = '';
   if (!storageOK) {
-    out += `<div class="banner bad no-print"><b>This window cannot save your data.</b> Download the file and open it in Chrome so your invoices and khata are kept.</div>`;
+    out += `<div class="banner bad no-print"><b>${t('This window cannot save your data.')}</b> ${t('Download the file and open it in Chrome so your invoices and khata are kept.')}</div>`;
   }
   if (can(BIZ) && storageOK) {
     const s = db.settings;
     const since = daysSince(s.lastBackup || s.firstUse);
-    const hasData = db.docs.length || db.parties.length || db.products.length;
+    const hasData = db.docs.length || db.parties.length || db.products.length || db.expenses.length;
     if (hasData && since >= 7 && s.backupSnooze !== today()) {
       out += `<div class="banner no-print">
-        <span>🔔 <b>Weekly backup reminder:</b> ${s.lastBackup ? `last backup was ${since} days ago.` : 'you have not downloaded a backup yet.'}
-        Your data is saved on this device, but a backup keeps it safe if the phone is lost or the browser is cleared.</span>
-        <span class="actions"><button class="primary small" onclick="exportData()">Download backup now</button>
-        <button class="small" onclick="snoozeBackup()">Remind me tomorrow</button></span>
+        <span>🔔 <b>${t('Weekly backup reminder:')}</b> ${s.lastBackup ? t('last backup was {n} days ago.', { n: since }) : t('you have not downloaded a backup yet.')}
+        ${t('Your data is saved on this device, but a backup keeps it safe if the phone is lost or the browser is cleared.')}</span>
+        <span class="actions"><button class="primary small" onclick="exportData()">${t('Download backup now')}</button>
+        <button class="small" onclick="snoozeBackup()">${t('Remind me tomorrow')}</button></span>
       </div>`;
     }
   }
@@ -213,6 +371,7 @@ function banners() {
 window.snoozeBackup = () => { db.settings.backupSnooze = today(); save(); render(); };
 
 function render() {
+  applyLang();
   const app = $('#app');
   if (!role || !ROLES[role]) { app.innerHTML = loginView(); bindLogin(); return; }
 
@@ -226,7 +385,7 @@ function render() {
     html = route(parts);
   } catch (e) {
     console.error(e);
-    html = `<div class="card">Something went wrong: ${h(e.message)}</div>`;
+    html = `<div class="card">${t('Something went wrong:')} ${h(e.message)}</div>`;
   }
   const activeFor = (n) => hash.startsWith(n.href)
     || (parts[0] === 'doc' && n.href === '#/list/' + (parts[1] === 'new' ? parts[2] : (db.docs.find((d) => d.id === parts[2]) || {}).kind))
@@ -235,14 +394,16 @@ function render() {
 
   app.innerHTML = `
     <div class="topbar">
-      <button class="menu-btn small" onclick="toggleMenu()" aria-label="Menu">☰</button>
+      <button class="menu-btn small" onclick="toggleMenu()" aria-label="${t('Menu')}">☰</button>
       <div class="title">${h(db.settings.company)}</div>
-      <div class="who">${h(ROLES[role].label)}</div>
-      <button class="small" onclick="logout()">Log out</button>
+      <div class="who">${h(t(ROLES[role].label))}</div>
+      ${installEvt ? `<button class="small" onclick="installApp()">⬇ ${t('Install app')}</button>` : ''}
+      <button class="small" onclick="toggleLang()">${lang === 'ur' ? 'English' : 'اردو'}</button>
+      <button class="small" onclick="logout()">${t('Log out')}</button>
     </div>
     <div class="shell">
       <nav class="side" id="side">
-        ${allowed.map((n) => `<a href="${n.href}" class="${activeFor(n) ? 'active' : ''}">${n.label}</a>`).join('')}
+        ${allowed.map((n) => `<a href="${n.href}" class="${activeFor(n) ? 'active' : ''}">${t(n.label)}</a>`).join('')}
       </nav>
       <main id="main">${banners()}${html}</main>
     </div>`;
@@ -250,7 +411,8 @@ function render() {
   window.scrollTo(0, 0);
 }
 
-function denied() { return `<div class="card">You do not have access to this page.</div>`; }
+function denied() { return `<div class="card">${t('You do not have access to this page.')}</div>`; }
+const notFound = () => `<div class="card">${t('Page not found.')}</div>`;
 
 function route(p) {
   const [page, a, b] = p;
@@ -260,11 +422,14 @@ function route(p) {
     case 'doc':       return can(BIZ) ? (a === 'view' ? docView(b) : docEdit(a, b)) : denied();
     case 'parties':   return can(BIZ) ? partiesView(a) : denied();
     case 'party':     return can(BIZ) ? partyView(a) : denied();
-    case 'inventory': return can(BIZ) ? inventoryView() : denied();
+    case 'inventory': return can(BIZ) ? inventoryView(a === 'low') : denied();
     case 'product':   return can(BIZ) ? productView(a) : denied();
+    case 'expenses':  return can(BIZ) ? expensesView() : denied();
+    case 'reports':   return can(BIZ) ? reportsView() : denied();
     case 'calc':      return can(['admin', 'engineer']) ? calcView(a || 'concrete') : denied();
+    case 'log':       return can(['admin']) ? logView() : denied();
     case 'settings':  return can(['admin']) ? settingsView() : denied();
-    default:          return `<div class="card">Page not found.</div>`;
+    default:          return notFound();
   }
 }
 
@@ -284,17 +449,18 @@ let loginRole = 'admin';
 function loginView() {
   return `
   <div class="login">
+    <div style="text-align:end;margin-bottom:8px"><button class="small" onclick="toggleLang()">${lang === 'ur' ? 'English' : 'اردو'}</button></div>
     <div class="card">
       ${db.settings.logo ? `<div style="text-align:center;margin-bottom:8px"><img src="${h(db.settings.logo)}" alt="" style="max-height:80px;max-width:100%"></div>` : ''}
       <h1>${h(db.settings.company)}</h1>
-      <p>Choose who you are and enter your PIN</p>
+      <p>${t('Choose who you are and enter your PIN')}</p>
       <div class="role-pick">
-        ${Object.entries(ROLES).map(([k, r]) => `<button type="button" data-role="${k}" class="${k === loginRole ? 'on' : ''}">${r.label.split(' ')[0]}</button>`).join('')}
+        ${Object.entries(ROLES).map(([k, r]) => `<button type="button" data-role="${k}" class="${k === loginRole ? 'on' : ''}">${t(r.label.split(' ')[0])}</button>`).join('')}
       </div>
       <form id="loginForm">
         <div class="field"><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" autocomplete="current-password" required></div>
         <div class="error" id="loginErr"></div>
-        <button class="primary" style="width:100%">Log in</button>
+        <button class="primary" style="width:100%">${t('Log in')}</button>
       </form>
     </div>
   </div>`;
@@ -310,10 +476,11 @@ function bindLogin() {
     if ($('#pin').value === db.settings.pins[loginRole]) {
       role = loginRole;
       try { sessionStorage.setItem(SESSION_KEY, role); } catch (er) {}
+      log('Logged in', t(ROLES[role].label)); save();
       location.hash = '';
       render();
     } else {
-      $('#loginErr').textContent = 'Wrong PIN. Please try again.';
+      $('#loginErr').textContent = t('Wrong PIN. Please try again.');
     }
   };
   $('#pin').focus();
@@ -321,72 +488,80 @@ function bindLogin() {
 
 /* ---------- Dashboard ---------- */
 function dashView() {
-  const month = today().slice(0, 7);
-  const inMonth = (k) => db.docs.filter((d) => d.kind === k && (d.date || '').startsWith(month))
-    .reduce((s, d) => s + docTotals(d).total, 0);
+  const rep = computeReport(monthStart(), today());
   const receivable = db.parties.filter((p) => p.type === 'customer').reduce((s, p) => s + Math.max(0, ledger(p).balance), 0);
   const payable = db.parties.filter((p) => p.type === 'dealer').reduce((s, p) => s + Math.max(0, ledger(p).balance), 0);
-  const recent = [...db.docs].sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.id.localeCompare(a.id)).slice(0, 8);
+  const recent = [...db.docs].sort((a, b) => byDate(b, a)).slice(0, 8);
   const low = db.products.filter(isLow);
+  const unpaid = db.docs.filter((d) => (d.kind === 'invoice' || d.kind === 'sale') && payInfo(d).status !== 'paid').length;
 
   return `
-  <div class="head"><h1>Dashboard</h1>
+  <div class="head"><h1>${t('Dashboard')}</h1>
     <div class="actions">
-      <a class="btn primary" href="#/doc/new/invoice">+ Invoice</a>
-      <a class="btn" href="#/doc/new/quote">+ Quotation</a>
-      <a class="btn" href="#/doc/new/purchase">+ Purchase</a>
+      <a class="btn primary" href="#/doc/new/invoice">+ ${t('Invoice')}</a>
+      <a class="btn" href="#/doc/new/quote">+ ${t('Quotation')}</a>
+      <a class="btn" href="#/doc/new/purchase">+ ${t('Purchase')}</a>
+      <a class="btn" href="#/expenses">+ ${t('Expense')}</a>
     </div>
   </div>
   <div class="stats">
-    <div class="stat"><div class="label">To receive from customers (baqaya)</div><div class="value pos">${rs(receivable)}</div></div>
-    <div class="stat"><div class="label">To pay to dealers</div><div class="value">${rs(payable)}</div></div>
-    <div class="stat"><div class="label">Sales this month</div><div class="value">${rs(inMonth('invoice') + inMonth('sale'))}</div></div>
-    <div class="stat"><div class="label">Purchases this month</div><div class="value">${rs(inMonth('purchase'))}</div></div>
+    <div class="stat"><div class="label">${t('To receive from customers (baqaya)')}</div><div class="value pos">${rs(receivable)}</div><div class="sub">${t('{n} invoices not fully paid', { n: unpaid })}</div></div>
+    <div class="stat"><div class="label">${t('To pay to dealers')}</div><div class="value">${rs(payable)}</div></div>
+    <div class="stat"><div class="label">${t('Sales this month')}</div><div class="value">${rs(rep.salesNet + rep.tax)}</div></div>
+    <div class="stat"><div class="label">${t('Expenses this month')}</div><div class="value">${rs(rep.expenses)}</div></div>
+    <div class="stat"><div class="label">${t('Profit this month')}</div><div class="value ${rep.net >= 0 ? 'neg' : 'pos'}">${rs(rep.net)}</div><div class="sub"><a href="#/reports">${t('See report')} →</a></div></div>
   </div>
   ${low.length ? `<div class="card warn-card">
-    <div class="head" style="margin-bottom:8px"><h2 style="margin:0">⚠ Low stock (${low.length})</h2><a href="#/inventory/low">See all</a></div>
-    <div class="table-wrap"><table><thead><tr><th>Product</th><th class="num">In stock</th><th class="num">Alert at</th></tr></thead>
+    <div class="head" style="margin-bottom:8px"><h2 style="margin:0">⚠ ${t('Low stock')} (${low.length})</h2><a href="#/inventory/low">${t('See all')}</a></div>
+    <div class="table-wrap"><table><thead><tr><th>${t('Product')}</th><th class="num">${t('In stock')}</th><th class="num">${t('Alert at')}</th></tr></thead>
     <tbody>${low.slice(0, 8).map((p) => `<tr class="click" onclick="go('#/product/${p.id}')"><td>${h(p.name)}</td><td class="num pos">${fmt(stockOf(p))} ${h(p.unit)}</td><td class="num">${fmt(p.lowAt)}</td></tr>`).join('')}</tbody></table></div>
   </div>` : ''}
   <div class="card">
-    <h2>Recent documents</h2>
+    <h2>${t('Recent documents')}</h2>
     ${docTable(recent, true)}
   </div>`;
 }
 
 /* ---------- Document lists ---------- */
 function docTable(list, showKind) {
-  if (!list.length) return `<div class="empty">Nothing here yet.</div>`;
+  if (!list.length) return `<div class="empty">${t('Nothing here yet.')}</div>`;
   return `<div class="table-wrap"><table>
-    <thead><tr>${showKind ? '<th>Type</th>' : ''}<th>No.</th><th>Date</th><th>Party</th><th class="num">Total</th><th class="num">Remaining</th><th></th></tr></thead>
+    <thead><tr>${showKind ? `<th>${t('Type')}</th>` : ''}<th>${t('No.')}</th><th>${t('Date')}</th><th>${t('Party')}</th><th class="num">${t('Total')}</th><th class="num">${t('Remaining')}</th><th>${t('Status')}</th><th></th></tr></thead>
     <tbody>${list.map((d) => {
-      const t = docTotals(d);
+      const pi = payInfo(d);
       const p = party(d.partyId);
-      const showDue = KINDS[d.kind].ledger;
+      const isLedger = KINDS[d.kind].ledger;
       return `<tr class="click" onclick="go('#/doc/view/${d.id}')">
-        ${showKind ? `<td><span class="tag">${KINDS[d.kind].label}</span></td>` : ''}
+        ${showKind ? `<td><span class="tag">${t(KINDS[d.kind].label)}</span></td>` : ''}
         <td>${h(d.no)}</td><td>${fdate(d.date)}</td><td>${h(p ? p.name : '-')}</td>
-        <td class="num">${rs(t.total)}</td>
-        <td class="num">${showDue ? (t.due > 0.004 ? `<span class="pos">${rs(t.due)}</span>` : '<span class="tag green">Paid</span>') : '<span class="muted">–</span>'}</td>
-        <td class="num"><a class="btn small" href="#/doc/edit/${d.id}" onclick="event.stopPropagation()">✏ Edit</a></td>
+        <td class="num">${rs(pi.total)}</td>
+        <td class="num">${isLedger ? (pi.due > 0.004 ? `<span class="pos">${rs(pi.due)}</span>` : rs(0)) : '<span class="muted">–</span>'}</td>
+        <td>${isLedger ? statusTag(pi.status) : quoteTag(d)}</td>
+        <td class="num"><a class="btn small" href="#/doc/edit/${d.id}" onclick="event.stopPropagation()">✏ ${t('Edit')}</a></td>
       </tr>`;
     }).join('')}</tbody></table></div>`;
 }
 
 let listSearch = '';
+let listStatus = '';
 function listView(kind) {
   const k = KINDS[kind];
   const q = listSearch.toLowerCase();
+  const statusOpts = k.ledger ? { '': 'All', unpaid: 'Unpaid', partial: 'Partly paid', paid: 'Paid' } : { '': 'All', ...QUOTE_STATUS };
+  if (!(listStatus in statusOpts)) listStatus = '';
   const list = db.docs.filter((d) => d.kind === kind)
     .filter((d) => !q || d.no.toLowerCase().includes(q) || (party(d.partyId)?.name || '').toLowerCase().includes(q))
-    .sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.id.localeCompare(a.id));
+    .filter((d) => !listStatus || (k.ledger ? payInfo(d).status === listStatus : (d.status || 'pending') === listStatus))
+    .sort((a, b) => byDate(b, a));
   const total = list.reduce((s, d) => s + docTotals(d).total, 0);
   return `
-  <div class="head"><h1>${k.plural}</h1><a class="btn primary" href="#/doc/new/${kind}">+ New ${k.label}</a></div>
+  <div class="head"><h1>${t(k.plural)}</h1><a class="btn primary" href="#/doc/new/${kind}">+ ${t('New')} ${t(k.label)}</a></div>
   <div class="card">
     <div class="row" style="margin-bottom:12px">
-      <div><input placeholder="Search by number or name…" value="${h(listSearch)}" oninput="listSearch=this.value; rerenderKeepFocus(this)"></div>
-      <div style="flex:0 0 auto" class="muted">${list.length} ${list.length === 1 ? 'item' : 'items'} · Total ${rs(total)}</div>
+      <div><input placeholder="${t('Search by number or name…')}" value="${h(listSearch)}" oninput="listSearch=this.value; rerenderKeepFocus(this)"></div>
+      <div style="flex:0 1 180px"><select onchange="listStatus=this.value; render()" aria-label="${t('Status')}">
+        ${Object.entries(statusOpts).map(([v, l]) => `<option value="${v}" ${v === listStatus ? 'selected' : ''}>${t(l)}</option>`).join('')}</select></div>
+      <div style="flex:0 0 auto" class="muted">${t('{n} items', { n: list.length })} · ${t('Total')} ${rs(total)}</div>
     </div>
     ${docTable(list, false)}
   </div>`;
@@ -407,8 +582,8 @@ function docEdit(mode, arg) {
       discount: 0, taxPct: db.settings.taxPct || 0, paid: 0, notes: '' };
   } else if (mode === 'edit') {
     d = db.docs.find((x) => x.id === arg);
-    if (!d) return `<div class="card">Document not found.</div>`;
-  } else return `<div class="card">Page not found.</div>`;
+    if (!d) return `<div class="card">${t('Document not found.')}</div>`;
+  } else return notFound();
 
   const draftKey = DRAFT_PREFIX + (d.id || 'new-' + d.kind);
   let draft = null;
@@ -421,66 +596,87 @@ function docEdit(mode, arg) {
   const pf = (f) => draft && draft['_' + f] !== undefined ? draft['_' + f] : (p ? p[f] : '');
   window._editing = structuredClone(d);
   window._draftKey = draftKey;
+  const cur = h(db.settings.currency);
 
   return `
-  <div class="head"><h1>${d.id ? 'Edit' : 'New'} ${k.label} <span class="muted" style="font-size:16px">${h(d.no)}</span></h1></div>
-  ${draft ? `<div class="banner no-print"><span>✔ Your unsaved changes were restored automatically.</span><button type="button" class="small" onclick="discardDraft()">Discard changes</button></div>` : ''}
+  <div class="head"><h1>${d.id ? t('Edit') : t('New')} ${t(k.label)} <span class="muted" style="font-size:16px">${h(d.no)}</span></h1></div>
+  ${draft ? `<div class="banner no-print"><span>✔ ${t('Your unsaved changes were restored automatically.')}</span><button type="button" class="small" onclick="discardDraft()">${t('Discard changes')}</button></div>` : ''}
   <form id="docForm" class="card">
     <div class="row">
       <div class="field">
-        <label for="f-party">${k.party === 'dealer' ? 'Dealer / Supplier' : 'Customer'} name</label>
-        <input id="f-party" list="partyList" value="${h(pf('name'))}" required autocomplete="off" placeholder="Type a name">
+        <label for="f-party">${k.party === 'dealer' ? t('Dealer / Supplier name') : t('Customer name')}</label>
+        <input id="f-party" list="partyList" value="${h(pf('name'))}" required autocomplete="off" placeholder="${t('Type a name')}">
         <datalist id="partyList">${partyList.map((x) => `<option value="${h(x.name)}">`).join('')}</datalist>
       </div>
-      <div class="field"><label for="f-phone">Phone</label><input id="f-phone" value="${h(pf('phone'))}"></div>
-      <div class="field"><label for="f-date">Date</label><input id="f-date" type="date" value="${h(d.date)}" required></div>
+      <div class="field"><label for="f-phone">${t('Phone')}</label><input id="f-phone" type="tel" value="${h(pf('phone'))}"></div>
+      <div class="field"><label for="f-date">${t('Date')}</label><input id="f-date" type="date" value="${h(d.date)}" required></div>
     </div>
-    <div class="field"><label for="f-address">Address</label><input id="f-address" value="${h(pf('address'))}"></div>
+    <div class="field"><label for="f-address">${t('Address')}</label><input id="f-address" value="${h(pf('address'))}"></div>
 
-    <h3 style="margin-top:8px">Items</h3>
-    <p class="note" style="margin-top:-6px">Start typing a product name to pick it from your inventory. Stock updates automatically.</p>
-    <datalist id="productList">${db.products.map((x) => `<option value="${h(x.name)}">In stock: ${fmt(stockOf(x))} ${h(x.unit)}</option>`).join('')}</datalist>
+    <h3 style="margin-top:8px">${t('Items')}</h3>
+    <p class="note" style="margin-top:-6px">${t('Start typing a product name to pick it from your inventory. Stock updates automatically.')}</p>
+    <datalist id="productList">${db.products.map((x) => `<option value="${h(x.name)}">${t('In stock')}: ${fmt(stockOf(x))} ${h(x.unit)}</option>`).join('')}</datalist>
     <div class="table-wrap">
       <table class="items-table">
-        <thead><tr><th style="min-width:200px">Description</th><th style="width:90px">Qty</th><th style="width:90px">Unit</th><th style="width:120px">Rate</th><th class="num" style="width:120px">Amount</th><th></th></tr></thead>
+        <thead><tr><th style="min-width:200px">${t('Description')}</th><th style="width:90px">${t('Qty')}</th><th style="width:90px">${t('Unit')}</th><th style="width:120px">${t('Rate')}</th><th class="num" style="width:120px">${t('Amount')}</th><th></th></tr></thead>
         <tbody id="itemRows"></tbody>
       </table>
     </div>
-    <button type="button" class="small" id="addItem" style="margin-top:8px">+ Add item</button>
+    <button type="button" class="small" id="addItem" style="margin-top:8px">+ ${t('Add item')}</button>
+    <div class="error" id="stockErr" style="margin-top:8px"></div>
 
-    <div class="row" style="margin-top:16px">
-      <div class="field"><label for="f-discount">Discount (${h(db.settings.currency)})</label><input id="f-discount" type="number" step="any" value="${h(d.discount)}"></div>
-      <div class="field"><label for="f-tax">Tax %</label><input id="f-tax" type="number" step="any" value="${h(d.taxPct)}"></div>
-      ${k.ledger ? `<div class="field"><label for="f-paid">${d.kind === 'purchase' ? 'Paid now' : 'Received now'} (${h(db.settings.currency)})</label><input id="f-paid" type="number" step="any" value="${h(d.paid)}"></div>` : ''}
+    <div class="row" style="margin-top:8px">
+      <div class="field"><label for="f-discount">${t('Discount')} (${cur})</label><input id="f-discount" type="number" step="any" value="${h(d.discount)}"></div>
+      <div class="field"><label for="f-tax">${t('Tax %')}</label><input id="f-tax" type="number" step="any" value="${h(d.taxPct)}"></div>
+      ${k.ledger ? `<div class="field"><label for="f-paid">${d.kind === 'purchase' ? t('Paid now') : t('Received now')} (${cur})</label><input id="f-paid" type="number" step="any" value="${h(d.paid)}"></div>` : ''}
     </div>
     <div class="totals" id="totals"></div>
-    <div class="field" style="margin-top:12px"><label for="f-notes">Notes</label><textarea id="f-notes">${h(d.notes)}</textarea></div>
+    <div class="field" style="margin-top:12px"><label for="f-notes">${t('Notes')}</label><textarea id="f-notes">${h(d.notes)}</textarea></div>
 
     <div class="actions">
-      <button class="primary">Save</button>
-      <a class="btn" href="${d.id ? `#/doc/view/${d.id}` : `#/list/${d.kind}`}" onclick="clearDraft()">Cancel</a>
+      <button class="primary">${t('Save')}</button>
+      <a class="btn" href="${d.id ? `#/doc/view/${d.id}` : `#/list/${d.kind}`}" onclick="clearDraft()">${t('Cancel')}</a>
     </div>
   </form>`;
 }
 window.clearDraft = () => { if (window._draftKey) lsDel(window._draftKey); };
 window.discardDraft = () => { clearDraft(); render(); };
 
+/* Stock problems for a document being edited: products whose quantity is more than what is available. */
+function stockProblems(d) {
+  if (KINDS[d.kind].stock !== -1) return [];
+  const original = d.id ? db.docs.find((x) => x.id === d.id) : null;
+  const want = {};
+  d.items.forEach((it) => { if (it.productId) want[it.productId] = (want[it.productId] || 0) + num(it.qty); });
+  const out = [];
+  Object.entries(want).forEach(([pid, qty]) => {
+    const pr = product(pid);
+    if (!pr) return;
+    let avail = stockOf(pr);
+    if (original && KINDS[original.kind].stock === -1) {
+      original.items.forEach((it) => { if (it.productId === pid) avail += num(it.qty); });
+    }
+    if (qty > avail + 1e-9) out.push({ pr, qty, avail });
+  });
+  return out;
+}
+
 function bindDocEdit() {
   const d = window._editing;
   const body = $('#itemRows');
   const stockHint = (it) => {
     const pr = it.productId && product(it.productId);
-    return pr ? `<div class="note" style="margin:2px 0 0">In stock: ${fmt(stockOf(pr))} ${h(pr.unit)}</div>` : '';
+    return pr ? `<div class="note" style="margin:2px 0 0">${t('In stock')}: ${fmt(stockOf(pr))} ${h(pr.unit)}</div>` : '';
   };
   const drawRows = () => {
     body.innerHTML = d.items.map((it, i) => `
       <tr>
-        <td><input data-i="${i}" data-f="desc" list="productList" autocomplete="off" value="${h(it.desc)}" placeholder="Item / work"><span data-hint="${i}">${stockHint(it)}</span></td>
+        <td><input data-i="${i}" data-f="desc" list="productList" autocomplete="off" value="${h(it.desc)}" placeholder="${t('Item / work')}"><span data-hint="${i}">${stockHint(it)}</span></td>
         <td><input data-i="${i}" data-f="qty" type="number" step="any" value="${h(it.qty)}"></td>
-        <td><input data-i="${i}" data-f="unit" value="${h(it.unit)}" placeholder="pcs, ft…"></td>
+        <td><input data-i="${i}" data-f="unit" value="${h(it.unit)}" placeholder="${t('pcs, ft…')}"></td>
         <td><input data-i="${i}" data-f="rate" type="number" step="any" value="${h(it.rate)}"></td>
         <td class="num" data-amt="${i}">${rs(num(it.qty) * num(it.rate))}</td>
-        <td><button type="button" class="small danger" data-del="${i}" aria-label="Remove item">✕</button></td>
+        <td><button type="button" class="small danger" data-del="${i}" aria-label="${t('Remove item')}">✕</button></td>
       </tr>`).join('');
   };
   const collect = () => {
@@ -494,16 +690,23 @@ function bindDocEdit() {
     collect();
     lsSet(window._draftKey, JSON.stringify({ ...d, _name: $('#f-party').value, _phone: $('#f-phone').value, _address: $('#f-address').value }));
   };
+  const checkStock = () => {
+    const probs = stockProblems(d);
+    $('#stockErr').innerHTML = probs.map((x) => `⚠ ${t('Not enough stock for {name}: only {avail} available, you entered {qty}.', { name: h(x.pr.name), avail: fmt(x.avail), qty: fmt(x.qty) })}`).join('<br>');
+    return probs;
+  };
   const drawTotals = () => {
     collect();
-    const t = docTotals(d);
+    const tt = docTotals(d);
     $('#totals').innerHTML = `
-      <div><span>Subtotal</span><span>${rs(t.sub)}</span></div>
-      ${t.discount ? `<div><span>Discount</span><span>− ${rs(t.discount)}</span></div>` : ''}
-      ${t.tax ? `<div><span>Tax (${fmt(d.taxPct)}%)</span><span>${rs(t.tax)}</span></div>` : ''}
-      <div class="grand"><span>Total</span><span>${rs(t.total)}</span></div>
-      ${KINDS[d.kind].ledger ? `<div><span>${d.kind === 'purchase' ? 'Paid' : 'Received'}</span><span>${rs(t.paid)}</span></div>
-      <div><b>Remaining</b><b>${rs(t.due)}</b></div>` : ''}`;
+      <div><span>${t('Subtotal')}</span><span>${rs(tt.sub)}</span></div>
+      ${tt.discount ? `<div><span>${t('Discount')}</span><span>− ${rs(tt.discount)}</span></div>` : ''}
+      ${tt.tax ? `<div><span>${t('Tax')} (${fmt(d.taxPct)}%)</span><span>${rs(tt.tax)}</span></div>` : ''}
+      <div class="grand"><span>${t('Total')}</span><span>${rs(tt.total)}</span></div>
+      ${KINDS[d.kind].ledger ? `<div><span>${d.kind === 'purchase' ? t('Paid') : t('Received')}</span><span>${rs(tt.paid)}</span></div>
+      <div><b>${t('Remaining')}</b><b>${rs(tt.due)}</b></div>` : ''}
+      <div class="note">${h(amountWords(tt.total))}</div>`;
+    checkStock();
   };
   drawRows(); drawTotals();
 
@@ -535,7 +738,6 @@ function bindDocEdit() {
   $('#addItem').onclick = () => { d.items.push({ desc: '', qty: 1, unit: '', rate: '' }); drawRows(); drawTotals(); $$('#itemRows input[data-f="desc"]').pop().focus(); };
   ['#f-discount', '#f-tax', '#f-paid'].forEach((s) => { const el = $(s); if (el) el.oninput = drawTotals; });
 
-  // Every change is kept as a draft, so nothing is lost if the app is closed.
   $('#docForm').addEventListener('input', saveDraft);
   $('#docForm').addEventListener('change', saveDraft);
 
@@ -549,24 +751,32 @@ function bindDocEdit() {
     const name = $('#f-party').value.trim();
     if (!name) return;
     collect();
-    const type = KINDS[d.kind].party;
-    let p = db.parties.find((x) => x.type === type && x.name.toLowerCase() === name.toLowerCase());
-    if (!p) { p = { id: uid(), type, name, phone: '', address: '', opening: 0 }; db.parties.push(p); }
-    if ($('#f-phone').value.trim()) p.phone = $('#f-phone').value.trim();
-    if ($('#f-address').value.trim()) p.address = $('#f-address').value.trim();
-
+    if (checkStock().length) {
+      alert(t('Not enough stock. Please add a Purchase or adjust the stock in Inventory first, or reduce the quantity.'));
+      return;
+    }
     const doc = { ...d };
     Object.keys(doc).forEach((key) => { if (key.startsWith('_')) delete doc[key]; });
-    doc.partyId = p.id;
     doc.items = doc.items.filter((it) => String(it.desc).trim() || num(it.rate));
     doc.discount = num(doc.discount); doc.taxPct = num(doc.taxPct); doc.paid = num(doc.paid);
-    if (!doc.items.length) { alert('Please add at least one item.'); return; }
+    if (!doc.items.length) { alert(t('Please add at least one item.')); return; }
 
+    const type = KINDS[d.kind].party;
+    let p = db.parties.find((x) => x.type === type && x.name.toLowerCase() === name.toLowerCase());
+    if (!p) { p = { id: uid(), type, name, phone: '', address: '', opening: 0 }; db.parties.push(p); log('Added ' + type, name); }
+    if ($('#f-phone').value.trim()) p.phone = $('#f-phone').value.trim();
+    if ($('#f-address').value.trim()) p.address = $('#f-address').value.trim();
+    doc.partyId = p.id;
+
+    const total = rs(docTotals(doc).total);
     if (!doc.id) {
       doc.id = uid(); doc.no = nextNo(doc.kind); db.docs.push(doc);
+      log('Created ' + KINDS[doc.kind].label, `${doc.no} – ${p.name} – ${total}`);
     } else {
       const i = db.docs.findIndex((x) => x.id === doc.id);
+      const before = i >= 0 ? rs(docTotals(db.docs[i]).total) : '';
       if (i >= 0) db.docs[i] = doc; else db.docs.push(doc);
+      log('Edited ' + KINDS[doc.kind].label, `${doc.no} – ${p.name} – ${before !== total ? `${before} → ${total}` : total}`);
     }
     save();
     clearDraft();
@@ -575,7 +785,7 @@ function bindDocEdit() {
 }
 
 /* ---------- Document view / print ---------- */
-function docHeader(s, title, no, date) {
+function docHeader(s, title, no, date, L = dt) {
   const logo = s.logo ? `<img class="doc-logo" src="${h(s.logo)}" alt="" style="height:${clampLogo(s.logoSize)}px">` : '';
   const nameBlock = (s.showName || !s.logo)
     ? `<div><div class="co">${h(s.company)}</div>${s.tagline ? `<div class="tagline">${h(s.tagline)}</div>` : ''}</div>`
@@ -585,78 +795,125 @@ function docHeader(s, title, no, date) {
     <div class="doc-head">
       <div class="brand">${logo}${nameBlock}</div>
       <div><div class="kind">${h(title)}</div>
-        <div style="text-align:right"><b>No:</b> ${h(no)}<br><b>Date:</b> ${fdate(date)}</div></div>
+        <div class="kind-meta"><b>${L('No:')}</b> <bdi>${h(no)}</bdi><br><b>${L('Date:')}</b> <bdi>${fdate(date)}</bdi></div></div>
     </div>
     ${contact ? `<div class="co-contact">${contact}</div>` : ''}`;
 }
+const docDir = () => (db.settings.docLang === 'ur' ? 'rtl' : 'ltr');
 
 function docView(id) {
   const d = db.docs.find((x) => x.id === id);
-  if (!d) return `<div class="card">Document not found.</div>`;
+  if (!d) return `<div class="card">${t('Document not found.')}</div>`;
   const k = KINDS[d.kind];
   const p = party(d.partyId) || { name: '-' };
-  const t = docTotals(d);
+  const pi = payInfo(d);
   const s = db.settings;
-  const convert = (d.kind === 'quote' || d.kind === 'estimate')
-    ? `<button onclick="convertDoc('${d.id}')">Make Invoice from this</button>` : '';
+  const isQuote = !k.ledger;
+  const wa = p.phone ? waLink(p.phone, docWhatsAppText(d)) : '';
+
+  const statusBar = isQuote ? `
+    <div class="card no-print"><div class="row" style="align-items:center">
+      <div style="flex:0 0 auto"><b>${t('Status')}:</b> ${quoteTag(d)}</div>
+      <div class="actions" style="flex:1 1 auto">
+        ${Object.entries(QUOTE_STATUS).map(([v, l]) => `<button class="small ${((d.status || 'pending') === v) ? 'primary' : ''}" onclick="setQuoteStatus('${d.id}','${v}')">${t(l)}</button>`).join('')}
+      </div>
+    </div></div>` : `
+    <div class="card no-print">
+      <div class="row" style="align-items:center;margin-bottom:${pi.due > 0.004 ? '12px' : '0'}">
+        <div style="flex:0 0 auto"><b>${t('Status')}:</b> ${statusTag(pi.status)}</div>
+        <div class="muted" style="flex:1 1 auto">${t(d.kind === 'purchase' ? 'Paid' : 'Received')}: ${rs(pi.received)}${pi.later ? ` (${t('incl. {amt} from khata', { amt: rs(pi.later) })})` : ''} · ${t('Remaining')}: <b>${rs(pi.due)}</b></div>
+      </div>
+      ${pi.due > 0.004 ? `<form class="row" onsubmit="payDoc(event,'${d.id}')">
+        <div><label for="pd-amt">${t(d.kind === 'purchase' ? 'Record payment made' : 'Record payment received')}</label><input id="pd-amt" type="number" step="any" min="0" value="${fmt(pi.due, 2).replace(/,/g, '')}" required></div>
+        <div><label for="pd-date">${t('Date')}</label><input id="pd-date" type="date" value="${today()}" required></div>
+        <div><label for="pd-note">${t('Note (cash, bank, cheque…)')}</label><input id="pd-note"></div>
+        <div style="flex:0 0 auto"><button class="primary">${t('Save payment')}</button></div>
+      </form>` : ''}
+    </div>`;
 
   return `
   <div class="head no-print">
-    <a href="#/list/${d.kind}">← All ${k.plural}</a>
+    <a href="#/list/${d.kind}">← ${t('All')} ${t(k.plural)}</a>
     <div class="actions">
-      <a class="btn primary" href="#/doc/edit/${d.id}">✏ Edit</a>
-      <button onclick="window.print()">Print / Save PDF</button>
-      ${convert}
-      <button class="danger" onclick="deleteDoc('${d.id}')">Delete</button>
+      <a class="btn primary" href="#/doc/edit/${d.id}">✏ ${t('Edit')}</a>
+      <button onclick="window.print()">${t('Print / Save PDF')}</button>
+      ${wa ? `<a class="btn wa" href="${h(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : `<button class="wa" onclick="alert(t('Add a phone number for this party first (Edit → Phone).'))">WhatsApp</button>`}
+      ${isQuote ? `<button onclick="convertDoc('${d.id}')">${t('Make Invoice from this')}</button>` : ''}
+      <button class="danger" onclick="deleteDoc('${d.id}')">${t('Delete')}</button>
     </div>
   </div>
-  <div class="doc" style="--doc:${safeColor(s.color)}">
-    ${docHeader(s, k.label, d.no, d.date)}
+  ${statusBar}
+  <div class="doc" dir="${docDir()}" lang="${db.settings.docLang}" style="--doc:${safeColor(s.color)}">
+    ${docHeader(s, dt(k.label), d.no, d.date)}
     <div class="doc-meta">
       <div>
-        <div class="muted" style="font-size:13px">${k.party === 'dealer' ? 'Supplier' : 'Bill to'}</div>
+        <div class="muted" style="font-size:13px">${k.party === 'dealer' ? dt('Supplier') : dt('Bill to')}</div>
         <b>${h(p.name)}</b><br>
         ${p.phone ? h(p.phone) + '<br>' : ''}${p.address ? h(p.address) : ''}
       </div>
+      ${k.ledger && d.kind !== 'purchase' ? `<div class="paid-stamp ${pi.status}">${dt(pi.status === 'paid' ? 'PAID' : pi.status === 'partial' ? 'PARTLY PAID' : 'UNPAID')}</div>` : ''}
     </div>
     <div class="table-wrap"><table class="doc-table">
-      <thead><tr><th>#</th><th>Description</th><th class="num">Qty</th><th>Unit</th><th class="num">Rate</th><th class="num">Amount</th></tr></thead>
+      <thead><tr><th>#</th><th>${dt('Description')}</th><th class="num">${dt('Qty')}</th><th>${dt('Unit')}</th><th class="num">${dt('Rate')}</th><th class="num">${dt('Amount')}</th></tr></thead>
       <tbody>${d.items.map((it, i) => `<tr><td>${i + 1}</td><td>${h(it.desc)}</td><td class="num">${fmt(it.qty)}</td><td>${h(it.unit)}</td><td class="num">${rs(it.rate)}</td><td class="num">${rs(num(it.qty) * num(it.rate))}</td></tr>`).join('')}</tbody>
     </table></div>
     <div class="totals" style="margin-top:12px">
-      <div><span>Subtotal</span><span>${rs(t.sub)}</span></div>
-      ${t.discount ? `<div><span>Discount</span><span>− ${rs(t.discount)}</span></div>` : ''}
-      ${t.tax ? `<div><span>Tax (${fmt(d.taxPct)}%)</span><span>${rs(t.tax)}</span></div>` : ''}
-      <div class="grand"><span>Total</span><span>${rs(t.total)}</span></div>
-      ${k.ledger ? `<div><span>${d.kind === 'purchase' ? 'Paid' : 'Received'}</span><span>${rs(t.paid)}</span></div><div><b>Remaining</b><b>${rs(t.due)}</b></div>` : ''}
+      <div><span>${dt('Subtotal')}</span><span>${rs(pi.sub)}</span></div>
+      ${pi.discount ? `<div><span>${dt('Discount')}</span><span>− ${rs(pi.discount)}</span></div>` : ''}
+      ${pi.tax ? `<div><span>${dt('Tax')} (${fmt(d.taxPct)}%)</span><span>${rs(pi.tax)}</span></div>` : ''}
+      <div class="grand"><span>${dt('Total')}</span><span>${rs(pi.total)}</span></div>
+      ${k.ledger ? `<div><span>${dt(d.kind === 'purchase' ? 'Paid' : 'Received')}</span><span>${rs(pi.received)}</span></div><div><b>${dt('Remaining')}</b><b>${rs(pi.due)}</b></div>` : ''}
     </div>
-    ${d.notes ? `<div style="margin-top:16px"><b>Notes</b><div style="white-space:pre-wrap">${h(d.notes)}</div></div>` : ''}
-    ${s.bank && d.kind !== 'purchase' ? `<div style="margin-top:16px"><b>Payment / bank details</b><div style="white-space:pre-wrap">${h(s.bank)}</div></div>` : ''}
-    ${s.terms && d.kind !== 'purchase' ? `<div style="margin-top:16px"><b>Terms</b><div class="muted" style="white-space:pre-wrap">${h(s.terms)}</div></div>` : ''}
-    ${s.showSign ? `<div class="sign"><div>Customer signature</div><div>For ${h(s.company)}</div></div>` : ''}
-    ${s.footer ? `<div class="doc-footer">${h(s.footer)}</div>` : ''}
+    ${s.showWords ? `<div class="words"><b>${dt('Amount in words:')}</b> <span dir="ltr">${h(amountWords(pi.total))}</span></div>` : ''}
+    ${d.notes ? `<div style="margin-top:16px"><b>${dt('Notes')}</b><div dir="auto" style="white-space:pre-wrap">${h(d.notes)}</div></div>` : ''}
+    ${s.bank && d.kind !== 'purchase' ? `<div style="margin-top:16px"><b>${dt('Payment / bank details')}</b><div dir="auto" style="white-space:pre-wrap">${h(s.bank)}</div></div>` : ''}
+    ${s.terms && d.kind !== 'purchase' ? `<div style="margin-top:16px"><b>${dt('Terms')}</b><div class="muted" dir="auto" style="white-space:pre-wrap">${h(s.terms)}</div></div>` : ''}
+    ${s.showSign ? `<div class="sign"><div>${dt('Customer signature')}</div><div>${dt('For')} ${h(s.company)}</div></div>` : ''}
+    ${s.footer ? `<div class="doc-footer" dir="auto">${h(s.footer)}</div>` : ''}
   </div>`;
 }
 
+window.payDoc = (e, id) => {
+  e.preventDefault();
+  const d = db.docs.find((x) => x.id === id);
+  const amt = num($('#pd-amt').value);
+  if (!d || amt <= 0) return;
+  db.entries.push({ id: uid(), partyId: d.partyId, docId: d.id, kind: 'pay', amount: amt, date: $('#pd-date').value, note: $('#pd-note').value.trim() });
+  log(d.kind === 'purchase' ? 'Payment made' : 'Payment received', `${d.no} – ${(party(d.partyId) || {}).name || ''} – ${rs(amt)}`);
+  save(); render();
+};
+window.setQuoteStatus = (id, st) => {
+  const d = db.docs.find((x) => x.id === id);
+  if (!d) return;
+  d.status = st;
+  log('Changed status', `${d.no} → ${QUOTE_STATUS[st]}`);
+  save(); render();
+};
 window.convertDoc = (id) => {
   const src = db.docs.find((x) => x.id === id);
   if (!src) return;
+  src.status = 'accepted';
   const d = { ...structuredClone(src), id: uid(), kind: 'invoice', no: nextNo('invoice'), date: today(), paid: 0,
     notes: (src.notes ? src.notes + '\n' : '') + `Ref: ${src.no}` };
-  db.docs.push(d); save();
+  delete d.status;
+  db.docs.push(d);
+  log('Created Invoice', `${d.no} from ${src.no}`);
+  save();
   location.hash = `#/doc/edit/${d.id}`;
 };
 window.deleteDoc = (id) => {
   const d = db.docs.find((x) => x.id === id);
-  if (!d || !confirm(`Delete ${KINDS[d.kind].label} ${d.no}? This cannot be undone.`)) return;
-  db.docs = db.docs.filter((x) => x.id !== id); save();
+  if (!d || !confirm(t('Delete {kind} {no}? This cannot be undone.', { kind: t(KINDS[d.kind].label), no: d.no }))) return;
+  db.docs = db.docs.filter((x) => x.id !== id);
+  db.entries.forEach((e) => { if (e.docId === id) delete e.docId; });
+  log('Deleted ' + KINDS[d.kind].label, `${d.no} – ${(party(d.partyId) || {}).name || ''} – ${rs(docTotals(d).total)}`);
+  save();
   location.hash = `#/list/${d.kind}`;
 };
 
 /* ---------- Inventory ---------- */
 let invSearch = '';
-function inventoryView() {
-  const lowOnly = (location.hash.split('/')[2] === 'low');
+function inventoryView(lowOnly) {
   const q = invSearch.toLowerCase();
   const all = db.products.map((p) => ({ p, stock: stockOf(p) }));
   const lowCount = all.filter(({ p, stock }) => stock <= num(p.lowAt)).length;
@@ -664,122 +921,308 @@ function inventoryView() {
   const list = all.filter(({ p, stock }) => (!q || p.name.toLowerCase().includes(q)) && (!lowOnly || stock <= num(p.lowAt)))
     .sort((a, b) => a.p.name.localeCompare(b.p.name));
   return `
-  <div class="head"><h1>Inventory / Stock</h1></div>
+  <div class="head"><h1>${t('Inventory / Stock')}</h1></div>
   <div class="stats">
-    <div class="stat"><div class="label">Products</div><div class="value">${db.products.length}</div></div>
-    <div class="stat"><div class="label">Low stock</div><div class="value ${lowCount ? 'pos' : ''}">${lowCount}</div></div>
-    <div class="stat"><div class="label">Stock value (at cost)</div><div class="value">${rs(value)}</div></div>
+    <div class="stat"><div class="label">${t('Products')}</div><div class="value">${db.products.length}</div></div>
+    <div class="stat"><div class="label">${t('Low stock')}</div><div class="value ${lowCount ? 'pos' : ''}">${lowCount}</div></div>
+    <div class="stat"><div class="label">${t('Stock value (at cost)')}</div><div class="value">${rs(value)}</div></div>
   </div>
   <div class="card">
-    <h2>Add product</h2>
+    <h2>${t('Add product')}</h2>
     <form class="row" onsubmit="addProduct(event)">
-      <div><label for="np-name">Product name</label><input id="np-name" required></div>
-      <div><label for="np-unit">Unit</label><input id="np-unit" placeholder="pcs, ft, kg, bag…"></div>
-      <div><label for="np-sale">Sale price</label><input id="np-sale" type="number" step="any"></div>
-      <div><label for="np-cost">Purchase price</label><input id="np-cost" type="number" step="any"></div>
-      <div><label for="np-open">Stock now</label><input id="np-open" type="number" step="any" value="0"></div>
-      <div><label for="np-low">Low stock alert at</label><input id="np-low" type="number" step="any" value="5"></div>
-      <div style="flex:0 0 auto"><button class="primary">Add</button></div>
+      <div><label for="np-name">${t('Product name')}</label><input id="np-name" required></div>
+      <div><label for="np-unit">${t('Unit')}</label><input id="np-unit" placeholder="${t('pcs, ft, kg, bag…')}"></div>
+      <div><label for="np-sale">${t('Sale price')}</label><input id="np-sale" type="number" step="any"></div>
+      <div><label for="np-cost">${t('Purchase price')}</label><input id="np-cost" type="number" step="any"></div>
+      <div><label for="np-open">${t('Stock now')}</label><input id="np-open" type="number" step="any" value="0"></div>
+      <div><label for="np-low">${t('Low stock alert at')}</label><input id="np-low" type="number" step="any" value="5"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Add')}</button></div>
     </form>
   </div>
   <div class="card">
     <div class="row" style="margin-bottom:12px">
-      <div><input placeholder="Search products…" value="${h(invSearch)}" oninput="invSearch=this.value; rerenderKeepFocus(this)"></div>
+      <div><input placeholder="${t('Search products…')}" value="${h(invSearch)}" oninput="invSearch=this.value; rerenderKeepFocus(this)"></div>
       <div style="flex:0 0 auto" class="actions">
-        <a class="btn small ${lowOnly ? '' : 'primary'}" href="#/inventory">All</a>
-        <a class="btn small ${lowOnly ? 'primary' : ''}" href="#/inventory/low">Low stock only</a>
+        <a class="btn small ${lowOnly ? '' : 'primary'}" href="#/inventory">${t('All')}</a>
+        <a class="btn small ${lowOnly ? 'primary' : ''}" href="#/inventory/low">${t('Low stock only')}</a>
       </div>
     </div>
     ${list.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Product</th><th class="num">In stock</th><th class="num">Sale price</th><th class="num">Purchase price</th><th></th></tr></thead>
+      <thead><tr><th>${t('Product')}</th><th class="num">${t('In stock')}</th><th class="num">${t('Sale price')}</th><th class="num">${t('Purchase price')}</th><th></th></tr></thead>
       <tbody>${list.map(({ p, stock }) => `<tr class="click" onclick="go('#/product/${p.id}')">
         <td>${h(p.name)}</td>
         <td class="num">${stock <= num(p.lowAt) ? `<span class="pos">${fmt(stock)} ${h(p.unit)}</span>` : `${fmt(stock)} ${h(p.unit)}`}</td>
         <td class="num">${rs(p.salePrice)}</td><td class="num">${rs(p.costPrice)}</td>
-        <td>${stock <= 0 ? '<span class="tag red">Out of stock</span>' : stock <= num(p.lowAt) ? '<span class="tag red">Low</span>' : ''}</td>
-      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${lowOnly ? 'No low-stock products. 👍' : 'No products yet. Add your first product above.'}</div>`}
+        <td>${stock <= 0 ? `<span class="tag red">${t('Out of stock')}</span>` : stock <= num(p.lowAt) ? `<span class="tag red">${t('Low')}</span>` : ''}</td>
+      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${lowOnly ? t('No low-stock products.') + ' 👍' : t('No products yet. Add your first product above.')}</div>`}
   </div>`;
 }
 window.addProduct = (e) => {
   e.preventDefault();
   const name = $('#np-name').value.trim();
-  if (findProduct(name)) { alert('A product with this name already exists.'); return; }
+  if (findProduct(name)) { alert(t('A product with this name already exists.')); return; }
   db.products.push({ id: uid(), name, unit: $('#np-unit').value.trim(), salePrice: num($('#np-sale').value),
     costPrice: num($('#np-cost').value), opening: num($('#np-open').value), lowAt: num($('#np-low').value) });
+  log('Added product', name);
   save(); render();
 };
 
 function productView(id) {
   const p = product(id);
-  if (!p) return `<div class="card">Product not found.</div>`;
+  if (!p) return `<div class="card">${t('Product not found.')}</div>`;
   const { rows, stock } = stockMoves(p);
   const used = rows.some((r) => r.link);
   return `
-  <div class="head no-print"><a href="#/inventory">← Inventory</a></div>
+  <div class="head no-print"><a href="#/inventory">← ${t('Inventory / Stock')}</a></div>
   <div class="card">
     <h1>${h(p.name)}</h1>
     <div class="stats" style="margin:8px 0 0">
-      <div class="stat"><div class="label">In stock</div><div class="value ${stock <= num(p.lowAt) ? 'pos' : ''}">${fmt(stock)} ${h(p.unit)}</div></div>
-      <div class="stat"><div class="label">Low stock alert at</div><div class="value">${fmt(p.lowAt)}</div></div>
-      <div class="stat"><div class="label">Stock value (at cost)</div><div class="value">${rs(Math.max(0, stock) * num(p.costPrice))}</div></div>
+      <div class="stat"><div class="label">${t('In stock')}</div><div class="value ${stock <= num(p.lowAt) ? 'pos' : ''}">${fmt(stock)} ${h(p.unit)}</div></div>
+      <div class="stat"><div class="label">${t('Low stock alert at')}</div><div class="value">${fmt(p.lowAt)}</div></div>
+      <div class="stat"><div class="label">${t('Stock value (at cost)')}</div><div class="value">${rs(Math.max(0, stock) * num(p.costPrice))}</div></div>
     </div>
   </div>
   <div class="card">
-    <h2>Add or remove stock</h2>
-    <p class="note" style="margin-top:-6px">Purchases add stock and invoices / sales remove it automatically. Use this for damage, returns or counting corrections.</p>
+    <h2>${t('Add or remove stock')}</h2>
+    <p class="note" style="margin-top:-6px">${t('Purchases add stock and invoices / sales remove it automatically. Use this for damage, returns or counting corrections.')}</p>
     <form class="row" onsubmit="adjustStock(event,'${p.id}')">
-      <div><label for="a-type">Type</label><select id="a-type"><option value="1">Add stock (+)</option><option value="-1">Remove stock (−)</option></select></div>
-      <div><label for="a-qty">Quantity</label><input id="a-qty" type="number" step="any" min="0" required></div>
-      <div><label for="a-date">Date</label><input id="a-date" type="date" value="${today()}" required></div>
-      <div><label for="a-note">Reason</label><input id="a-note" placeholder="damaged, returned…"></div>
-      <div style="flex:0 0 auto"><button class="primary">Save</button></div>
+      <div><label for="a-type">${t('Type')}</label><select id="a-type"><option value="1">${t('Add stock (+)')}</option><option value="-1">${t('Remove stock (−)')}</option></select></div>
+      <div><label for="a-qty">${t('Quantity')}</label><input id="a-qty" type="number" step="any" min="0" required></div>
+      <div><label for="a-date">${t('Date')}</label><input id="a-date" type="date" value="${today()}" required></div>
+      <div><label for="a-note">${t('Reason')}</label><input id="a-note" placeholder="${t('damaged, returned…')}"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Save')}</button></div>
     </form>
   </div>
   <div class="card">
-    <h2>Stock history</h2>
+    <h2>${t('Stock history')}</h2>
     ${rows.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Date</th><th>Details</th><th class="num">In</th><th class="num">Out</th><th class="num">Balance</th><th></th></tr></thead>
+      <thead><tr><th>${t('Date')}</th><th>${t('Details')}</th><th class="num">${t('In')}</th><th class="num">${t('Out')}</th><th class="num">${t('Balance')}</th><th></th></tr></thead>
       <tbody>${rows.map((r) => `<tr><td>${fdate(r.date)}</td><td>${r.link ? `<a href="${r.link}">${h(r.desc)}</a>` : h(r.desc)}</td>
         <td class="num">${r.qty > 0 ? fmt(r.qty) : ''}</td><td class="num">${r.qty < 0 ? fmt(-r.qty) : ''}</td><td class="num">${fmt(r.bal)}</td>
-        <td>${r.adjId ? `<button class="small danger" onclick="deleteAdj('${r.adjId}')" aria-label="Delete">✕</button>` : ''}</td></tr>`).join('')}</tbody>
-    </table></div>` : `<div class="empty">No stock movements yet.</div>`}
+        <td>${r.adjId ? `<button class="small danger" onclick="deleteAdj('${r.adjId}')" aria-label="${t('Delete')}">✕</button>` : ''}</td></tr>`).join('')}</tbody>
+    </table></div>` : `<div class="empty">${t('No stock movements yet.')}</div>`}
   </div>
   <div class="card">
-    <h2>Edit product</h2>
+    <h2>${t('Edit product')}</h2>
     <form class="row" onsubmit="saveProduct(event,'${p.id}')">
-      <div><label for="ep-name">Name</label><input id="ep-name" value="${h(p.name)}" required></div>
-      <div><label for="ep-unit">Unit</label><input id="ep-unit" value="${h(p.unit)}"></div>
-      <div><label for="ep-sale">Sale price</label><input id="ep-sale" type="number" step="any" value="${h(p.salePrice)}"></div>
-      <div><label for="ep-cost">Purchase price</label><input id="ep-cost" type="number" step="any" value="${h(p.costPrice)}"></div>
-      <div><label for="ep-open">Opening stock</label><input id="ep-open" type="number" step="any" value="${h(p.opening)}"></div>
-      <div><label for="ep-low">Low stock alert at</label><input id="ep-low" type="number" step="any" value="${h(p.lowAt)}"></div>
-      <div style="flex:0 0 auto" class="actions"><button class="primary">Save</button>
-        <button type="button" class="danger" onclick="deleteProduct('${p.id}')" ${used ? 'disabled title="Used in documents"' : ''}>Delete</button></div>
+      <div><label for="ep-name">${t('Name')}</label><input id="ep-name" value="${h(p.name)}" required></div>
+      <div><label for="ep-unit">${t('Unit')}</label><input id="ep-unit" value="${h(p.unit)}"></div>
+      <div><label for="ep-sale">${t('Sale price')}</label><input id="ep-sale" type="number" step="any" value="${h(p.salePrice)}"></div>
+      <div><label for="ep-cost">${t('Purchase price')}</label><input id="ep-cost" type="number" step="any" value="${h(p.costPrice)}"></div>
+      <div><label for="ep-open">${t('Opening stock')}</label><input id="ep-open" type="number" step="any" value="${h(p.opening)}"></div>
+      <div><label for="ep-low">${t('Low stock alert at')}</label><input id="ep-low" type="number" step="any" value="${h(p.lowAt)}"></div>
+      <div style="flex:0 0 auto" class="actions"><button class="primary">${t('Save')}</button>
+        <button type="button" class="danger" onclick="deleteProduct('${p.id}')" ${used ? `disabled title="${t('Used in documents')}"` : ''}>${t('Delete')}</button></div>
     </form>
   </div>`;
 }
 window.adjustStock = (e, id) => {
   e.preventDefault();
-  db.stockAdj.push({ id: uid(), productId: id, date: $('#a-date').value, qty: num($('#a-type').value) * num($('#a-qty').value), note: $('#a-note').value.trim() });
+  const p = product(id);
+  const sign = num($('#a-type').value);
+  const qty = num($('#a-qty').value);
+  if (sign < 0 && qty > stockOf(p) + 1e-9) { alert(t('You cannot remove more than the stock available ({n}).', { n: fmt(stockOf(p)) })); return; }
+  db.stockAdj.push({ id: uid(), productId: id, date: $('#a-date').value, qty: sign * qty, note: $('#a-note').value.trim() });
+  log('Stock adjustment', `${p.name}: ${sign > 0 ? '+' : '−'}${fmt(qty)}`);
   save(); render();
 };
-window.deleteAdj = (id) => { if (!confirm('Delete this stock entry?')) return; db.stockAdj = db.stockAdj.filter((a) => a.id !== id); save(); render(); };
+window.deleteAdj = (id) => {
+  if (!confirm(t('Delete this stock entry?'))) return;
+  const a = db.stockAdj.find((x) => x.id === id);
+  db.stockAdj = db.stockAdj.filter((x) => x.id !== id);
+  if (a) log('Deleted stock adjustment', `${(product(a.productId) || {}).name || ''}: ${fmt(a.qty)}`);
+  save(); render();
+};
 window.saveProduct = (e, id) => {
   e.preventDefault();
   const p = product(id);
   const name = $('#ep-name').value.trim();
   const other = findProduct(name);
-  if (other && other.id !== id) { alert('Another product already has this name.'); return; }
+  if (other && other.id !== id) { alert(t('Another product already has this name.')); return; }
   Object.assign(p, { name, unit: $('#ep-unit').value.trim(), salePrice: num($('#ep-sale').value), costPrice: num($('#ep-cost').value),
     opening: num($('#ep-open').value), lowAt: num($('#ep-low').value) });
+  log('Edited product', name);
   save(); render();
 };
 window.deleteProduct = (id) => {
-  if (!confirm('Delete this product?')) return;
-  db.products = db.products.filter((p) => p.id !== id);
+  if (!confirm(t('Delete this product?'))) return;
+  const p = product(id);
+  db.products = db.products.filter((x) => x.id !== id);
   db.stockAdj = db.stockAdj.filter((a) => a.productId !== id);
+  log('Deleted product', p ? p.name : '');
   save(); location.hash = '#/inventory';
 };
+
+/* ---------- Expenses ---------- */
+let expMonth = '';
+function expensesView() {
+  if (!expMonth) expMonth = today().slice(0, 7);
+  const list = db.expenses.filter((x) => (x.date || '').startsWith(expMonth)).sort((a, b) => byDate(b, a));
+  const total = list.reduce((s, x) => s + num(x.amount), 0);
+  const byCat = {};
+  list.forEach((x) => { byCat[x.category] = (byCat[x.category] || 0) + num(x.amount); });
+  const cats = [...new Set([...EXPENSE_CATS, ...db.expenses.map((x) => x.category).filter(Boolean)])];
+  return `
+  <div class="head"><h1>${t('Expenses')}</h1></div>
+  <div class="card">
+    <h2>${t('Add expense')}</h2>
+    <form class="row" onsubmit="addExpense(event)">
+      <div><label for="x-date">${t('Date')}</label><input id="x-date" type="date" value="${today()}" required></div>
+      <div><label for="x-cat">${t('Category')}</label><input id="x-cat" list="catList" required placeholder="${t('Rent, Salary, Fuel…')}">
+        <datalist id="catList">${cats.map((c) => `<option value="${h(c)}">${h(t(c))}</option>`).join('')}</datalist></div>
+      <div><label for="x-amt">${t('Amount')}</label><input id="x-amt" type="number" step="any" min="0" required></div>
+      <div><label for="x-note">${t('Details')}</label><input id="x-note" placeholder="${t('e.g. shop rent November')}"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Add')}</button></div>
+    </form>
+  </div>
+  <div class="card">
+    <div class="row" style="margin-bottom:12px;align-items:center">
+      <div style="flex:0 1 200px"><label for="x-month">${t('Month')}</label><input id="x-month" type="month" value="${h(expMonth)}" onchange="expMonth=this.value; render()"></div>
+      <div class="stat" style="flex:0 1 260px"><div class="label">${t('Total this month')}</div><div class="value">${rs(total)}</div></div>
+    </div>
+    ${Object.keys(byCat).length ? `<div class="chips">${Object.entries(byCat).sort((a, b) => b[1] - a[1]).map(([c, v]) => `<span class="chip">${h(t(c))}: <b>${rs(v)}</b></span>`).join('')}</div>` : ''}
+    ${list.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>${t('Date')}</th><th>${t('Category')}</th><th>${t('Details')}</th><th class="num">${t('Amount')}</th><th></th></tr></thead>
+      <tbody>${list.map((x) => `<tr><td>${fdate(x.date)}</td><td>${h(t(x.category))}</td><td>${h(x.note)}</td><td class="num">${rs(x.amount)}</td>
+        <td><button class="small danger" onclick="deleteExpense('${x.id}')" aria-label="${t('Delete')}">✕</button></td></tr>`).join('')}</tbody>
+    </table></div>` : `<div class="empty">${t('No expenses in this month.')}</div>`}
+  </div>`;
+}
+window.addExpense = (e) => {
+  e.preventDefault();
+  const x = { id: uid(), date: $('#x-date').value, category: $('#x-cat').value.trim(), amount: num($('#x-amt').value), note: $('#x-note').value.trim() };
+  db.expenses.push(x);
+  expMonth = x.date.slice(0, 7);
+  log('Added expense', `${x.category} – ${rs(x.amount)}`);
+  save(); render();
+};
+window.deleteExpense = (id) => {
+  if (!confirm(t('Delete this expense?'))) return;
+  const x = db.expenses.find((y) => y.id === id);
+  db.expenses = db.expenses.filter((y) => y.id !== id);
+  if (x) log('Deleted expense', `${x.category} – ${rs(x.amount)}`);
+  save(); render();
+};
+
+/* ---------- Reports ---------- */
+function computeReport(from, to) {
+  const inR = (d) => (d || '') >= from && (d || '') <= to;
+  const r = { salesNet: 0, tax: 0, cogs: 0, purchases: 0, expenses: 0, received: 0, paidOut: 0, unlinkedSales: 0,
+    byCustomer: {}, byProduct: {}, byCat: {}, count: 0 };
+  db.docs.filter((d) => inR(d.date)).forEach((d) => {
+    const tt = docTotals(d);
+    if (d.kind === 'invoice' || d.kind === 'sale') {
+      r.count++;
+      const net = tt.sub - tt.discount;
+      r.salesNet += net; r.tax += tt.tax; r.received += tt.paid;
+      const name = (party(d.partyId) || {}).name || '-';
+      const c = r.byCustomer[name] || (r.byCustomer[name] = { sales: 0, docs: 0 });
+      c.sales += tt.total; c.docs++;
+      const factor = tt.sub ? net / tt.sub : 1; // spread discount over items
+      d.items.forEach((it) => {
+        const rev = num(it.qty) * num(it.rate) * factor;
+        const pr = it.productId && product(it.productId);
+        if (pr) {
+          const cost = num(it.qty) * num(pr.costPrice);
+          r.cogs += cost;
+          const x = r.byProduct[pr.id] || (r.byProduct[pr.id] = { name: pr.name, unit: pr.unit, qty: 0, rev: 0, cost: 0 });
+          x.qty += num(it.qty); x.rev += rev; x.cost += cost;
+        } else r.unlinkedSales += rev;
+      });
+    } else if (d.kind === 'purchase') {
+      r.purchases += tt.total; r.paidOut += tt.paid;
+    }
+  });
+  db.entries.filter((e) => e.kind === 'pay' && inR(e.date)).forEach((e) => {
+    const p = party(e.partyId);
+    if (!p) return;
+    if (p.type === 'customer') r.received += num(e.amount); else r.paidOut += num(e.amount);
+  });
+  db.expenses.filter((x) => inR(x.date)).forEach((x) => {
+    r.expenses += num(x.amount); r.paidOut += num(x.amount);
+    r.byCat[x.category] = (r.byCat[x.category] || 0) + num(x.amount);
+  });
+  r.gross = r.salesNet - r.cogs;
+  r.net = r.gross - r.expenses;
+  return r;
+}
+
+let repFrom = '', repTo = '';
+function reportsView() {
+  if (!repFrom) repFrom = monthStart();
+  if (!repTo) repTo = today();
+  const r = computeReport(repFrom, repTo);
+  const y = today().slice(0, 4);
+  const quick = [
+    ['This month', monthStart(), today()],
+    ['Last month', (() => { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - 1); return d.toISOString().slice(0, 8) + '01'; })(),
+      (() => { const d = new Date(); d.setDate(0); return d.toISOString().slice(0, 10); })()],
+    ['This year', y + '-01-01', today()],
+  ];
+  const row = (l, v, cls = '') => `<div><span>${t(l)}</span><b class="${cls}">${v}</b></div>`;
+  return `
+  <div class="head"><h1>${t('Reports & Profit')}</h1><button class="no-print" onclick="window.print()">${t('Print / Save PDF')}</button></div>
+  <div class="card no-print">
+    <div class="row">
+      <div><label for="r-from">${t('From')}</label><input id="r-from" type="date" value="${repFrom}" onchange="repFrom=this.value; render()"></div>
+      <div><label for="r-to">${t('To')}</label><input id="r-to" type="date" value="${repTo}" onchange="repTo=this.value; render()"></div>
+      <div class="actions" style="flex:2 1 260px">${quick.map(([l, f, to]) => `<button class="small ${repFrom === f && repTo === to ? 'primary' : ''}" onclick="repFrom='${f}'; repTo='${to}'; render()">${t(l)}</button>`).join('')}</div>
+    </div>
+  </div>
+  <p class="muted print-only">${h(db.settings.company)} · ${fdate(repFrom)} – ${fdate(repTo)}</p>
+  <div class="stats">
+    <div class="stat"><div class="label">${t('Sales (without tax)')}</div><div class="value">${rs(r.salesNet)}</div><div class="sub">${t('{n} invoices / sales', { n: r.count })}</div></div>
+    <div class="stat"><div class="label">${t('Expenses')}</div><div class="value">${rs(r.expenses)}</div></div>
+    <div class="stat"><div class="label">${t('Net profit')}</div><div class="value ${r.net >= 0 ? 'neg' : 'pos'}">${rs(r.net)}</div></div>
+  </div>
+  <div class="grid2">
+    <div class="card">
+      <h2>${t('Profit & loss')}</h2>
+      <div class="result">
+        ${row('Sales (without tax)', rs(r.salesNet))}
+        ${row('Cost of goods sold', '− ' + rs(r.cogs))}
+        ${row('Gross profit', rs(r.gross))}
+        ${row('Expenses', '− ' + rs(r.expenses))}
+        ${row('Net profit', rs(r.net), r.net >= 0 ? 'neg' : 'pos')}
+      </div>
+      ${r.unlinkedSales ? `<p class="note">${t('{amt} of sales are items not linked to inventory, so their cost is not known and counted as zero.', { amt: rs(r.unlinkedSales) })}</p>` : ''}
+    </div>
+    <div class="card">
+      <h2>${t('Cash flow')}</h2>
+      <div class="result">
+        ${row('Money received', rs(r.received), 'neg')}
+        ${row('Money paid (dealers + expenses)', rs(r.paidOut))}
+        ${row('Difference', rs(r.received - r.paidOut), r.received - r.paidOut >= 0 ? 'neg' : 'pos')}
+        ${row('Purchases', rs(r.purchases))}
+        ${row('Tax collected', rs(r.tax))}
+      </div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>${t('Product-wise')}</h2>
+    ${Object.keys(r.byProduct).length ? `<div class="table-wrap"><table>
+      <thead><tr><th>${t('Product')}</th><th class="num">${t('Qty sold')}</th><th class="num">${t('Sales')}</th><th class="num">${t('Cost')}</th><th class="num">${t('Profit')}</th></tr></thead>
+      <tbody>${Object.values(r.byProduct).sort((a, b) => (b.rev - b.cost) - (a.rev - a.cost)).map((x) => `<tr><td>${h(x.name)}</td><td class="num">${fmt(x.qty)} ${h(x.unit)}</td>
+        <td class="num">${rs(x.rev)}</td><td class="num">${rs(x.cost)}</td><td class="num ${x.rev - x.cost >= 0 ? 'neg' : 'pos'}">${rs(x.rev - x.cost)}</td></tr>`).join('')}</tbody>
+    </table></div>` : `<div class="empty">${t('No inventory products sold in this period.')}</div>`}
+  </div>
+  <div class="grid2">
+    <div class="card">
+      <h2>${t('Customer-wise')}</h2>
+      ${Object.keys(r.byCustomer).length ? `<div class="table-wrap"><table>
+        <thead><tr><th>${t('Customer')}</th><th class="num">${t('Bills')}</th><th class="num">${t('Sales')}</th></tr></thead>
+        <tbody>${Object.entries(r.byCustomer).sort((a, b) => b[1].sales - a[1].sales).map(([n, x]) => `<tr><td>${h(n)}</td><td class="num">${x.docs}</td><td class="num">${rs(x.sales)}</td></tr>`).join('')}</tbody>
+      </table></div>` : `<div class="empty">${t('No sales in this period.')}</div>`}
+    </div>
+    <div class="card">
+      <h2>${t('Expenses by category')}</h2>
+      ${Object.keys(r.byCat).length ? `<div class="table-wrap"><table>
+        <thead><tr><th>${t('Category')}</th><th class="num">${t('Amount')}</th></tr></thead>
+        <tbody>${Object.entries(r.byCat).sort((a, b) => b[1] - a[1]).map(([c, v]) => `<tr><td>${h(t(c))}</td><td class="num">${rs(v)}</td></tr>`).join('')}</tbody>
+      </table></div>` : `<div class="empty">${t('No expenses in this period.')}</div>`}
+    </div>
+  </div>`;
+}
 
 /* ---------- Khata: party lists ---------- */
 let partySearch = '';
@@ -792,121 +1235,169 @@ function partiesView(type) {
     .sort((a, b) => b.bal - a.bal || a.p.name.localeCompare(b.p.name));
   const total = list.reduce((s, x) => s + x.bal, 0);
   return `
-  <div class="head"><h1>${isCust ? 'Customer' : 'Dealer'} Khata</h1></div>
-  <div class="stats"><div class="stat"><div class="label">${isCust ? 'Total to receive (baqaya)' : 'Total to pay'}</div><div class="value ${total > 0 ? 'pos' : ''}">${rs(total)}</div></div></div>
+  <div class="head"><h1>${t(isCust ? 'Customer Khata' : 'Dealer Khata')}</h1></div>
+  <div class="stats"><div class="stat"><div class="label">${t(isCust ? 'Total to receive (baqaya)' : 'Total to pay')}</div><div class="value ${total > 0 ? 'pos' : ''}">${rs(total)}</div></div></div>
   <div class="card">
-    <h2>Add ${isCust ? 'customer' : 'dealer'}</h2>
+    <h2>${t(isCust ? 'Add customer' : 'Add dealer')}</h2>
     <form class="row" onsubmit="addParty(event,'${type}')">
-      <div><label for="np-name">Name</label><input id="np-name" required></div>
-      <div><label for="np-phone">Phone</label><input id="np-phone"></div>
-      <div><label for="np-address">Address</label><input id="np-address"></div>
-      <div><label for="np-open">${isCust ? 'Old balance they owe' : 'Old balance we owe'}</label><input id="np-open" type="number" step="any" value="0"></div>
-      <div style="flex:0 0 auto"><button class="primary">Add</button></div>
+      <div><label for="np-name">${t('Name')}</label><input id="np-name" required></div>
+      <div><label for="np-phone">${t('Phone')}</label><input id="np-phone" type="tel"></div>
+      <div><label for="np-address">${t('Address')}</label><input id="np-address"></div>
+      <div><label for="np-open">${t(isCust ? 'Old balance they owe' : 'Old balance we owe')}</label><input id="np-open" type="number" step="any" value="0"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Add')}</button></div>
     </form>
   </div>
   <div class="card">
-    <div style="margin-bottom:12px"><input placeholder="Search by name or phone…" value="${h(partySearch)}" oninput="partySearch=this.value; rerenderKeepFocus(this)"></div>
+    <div style="margin-bottom:12px"><input placeholder="${t('Search by name or phone…')}" value="${h(partySearch)}" oninput="partySearch=this.value; rerenderKeepFocus(this)"></div>
     ${list.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Name</th><th>Phone</th><th class="num">${isCust ? 'They owe (baqaya)' : 'We owe'}</th></tr></thead>
+      <thead><tr><th>${t('Name')}</th><th>${t('Phone')}</th><th class="num">${t(isCust ? 'They owe (baqaya)' : 'We owe')}</th></tr></thead>
       <tbody>${list.map(({ p, bal }) => `<tr class="click" onclick="go('#/party/${p.id}')">
         <td>${h(p.name)}</td><td>${h(p.phone)}</td>
-        <td class="num">${bal > 0.004 ? `<span class="pos">${rs(bal)}</span>` : bal < -0.004 ? `<span class="neg">${rs(-bal)} advance</span>` : '<span class="tag green">Clear</span>'}</td>
-      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">No ${isCust ? 'customers' : 'dealers'} yet.</div>`}
+        <td class="num">${bal > 0.004 ? `<span class="pos">${rs(bal)}</span>` : bal < -0.004 ? `<span class="neg">${rs(-bal)} ${t('advance')}</span>` : `<span class="tag green">${t('Clear')}</span>`}</td>
+      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${t(isCust ? 'No customers yet.' : 'No dealers yet.')}</div>`}
   </div>`;
 }
 window.addParty = (e, type) => {
   e.preventDefault();
   const name = $('#np-name').value.trim();
-  if (db.parties.some((p) => p.type === type && p.name.toLowerCase() === name.toLowerCase())) { alert('This name already exists.'); return; }
+  if (db.parties.some((p) => p.type === type && p.name.toLowerCase() === name.toLowerCase())) { alert(t('This name already exists.')); return; }
   db.parties.push({ id: uid(), type, name, phone: $('#np-phone').value.trim(), address: $('#np-address').value.trim(), opening: num($('#np-open').value) });
+  log('Added ' + type, name);
   save(); render();
 };
 
 /* ---------- Khata: single party ledger ---------- */
 function partyView(id) {
   const p = party(id);
-  if (!p) return `<div class="card">Not found.</div>`;
+  if (!p) return `<div class="card">${t('Not found.')}</div>`;
   const isCust = p.type === 'customer';
   const { rows, balance } = ledger(p);
   const docs = db.docs.filter((d) => d.partyId === p.id);
+  const open = docs.filter((d) => KINDS[d.kind].ledger && payInfo(d).status !== 'paid').sort(byDate);
+  const s = db.settings;
+  const waText = [`*${s.company}*`, `${t('Khata statement')}: ${p.name}`, `${t('Date')}: ${fdate(today())}`, '',
+    ...open.map((d) => `${d.no} (${fdate(d.date)}): ${rs(payInfo(d).due)}`), '',
+    `*${t(isCust ? 'Balance due' : 'Balance')}: ${rs(balance)}*`, s.bank ? '\n' + s.bank : '', s.phone ? `📞 ${s.phone}` : ''].join('\n').trim();
+
   return `
   <div class="head no-print">
-    <a href="#/parties/${p.type}">← ${isCust ? 'Customer' : 'Dealer'} Khata</a>
+    <a href="#/parties/${p.type}">← ${t(isCust ? 'Customer Khata' : 'Dealer Khata')}</a>
     <div class="actions">
-      <button onclick="window.print()">Print statement</button>
-      <a class="btn" href="#/doc/new/${isCust ? 'invoice' : 'purchase'}">+ ${isCust ? 'Invoice' : 'Purchase'}</a>
+      <button onclick="window.print()">${t('Print statement')}</button>
+      ${p.phone ? `<a class="btn wa" href="${h(waLink(p.phone, waText))}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
+      <a class="btn" href="#/doc/new/${isCust ? 'invoice' : 'purchase'}">+ ${t(isCust ? 'Invoice' : 'Purchase')}</a>
     </div>
   </div>
   <div class="card">
     <h1>${h(p.name)}</h1>
-    <div class="muted">${[p.phone, p.address].filter(Boolean).map(h).join(' · ') || 'No contact details'}</div>
+    <div class="muted">${[p.phone, p.address].filter(Boolean).map(h).join(' · ') || t('No contact details')}</div>
     <div class="stat" style="margin-top:12px;max-width:320px">
-      <div class="label">${isCust ? 'Customer owes us (baqaya)' : 'We owe dealer'}</div>
-      <div class="value ${balance > 0.004 ? 'pos' : 'neg'}">${balance < -0.004 ? rs(-balance) + ' advance' : rs(balance)}</div>
+      <div class="label">${t(isCust ? 'Customer owes us (baqaya)' : 'We owe dealer')}</div>
+      <div class="value ${balance > 0.004 ? 'pos' : 'neg'}">${balance < -0.004 ? rs(-balance) + ' ' + t('advance') : rs(balance)}</div>
     </div>
   </div>
 
+  ${open.length ? `<div class="card no-print">
+    <h2>${t('Unpaid bills')}</h2>
+    <div class="table-wrap"><table><thead><tr><th>${t('No.')}</th><th>${t('Date')}</th><th class="num">${t('Total')}</th><th class="num">${t('Remaining')}</th><th>${t('Status')}</th></tr></thead>
+    <tbody>${open.map((d) => { const pi = payInfo(d); return `<tr class="click" onclick="go('#/doc/view/${d.id}')"><td>${h(d.no)}</td><td>${fdate(d.date)}</td><td class="num">${rs(pi.total)}</td><td class="num pos">${rs(pi.due)}</td><td>${statusTag(pi.status)}</td></tr>`; }).join('')}</tbody></table></div>
+  </div>` : ''}
+
   <div class="card no-print">
-    <h2>Add entry</h2>
+    <h2>${t('Add entry')}</h2>
     <form class="row" onsubmit="addEntry(event,'${p.id}')">
-      <div><label for="e-kind">Type</label>
+      <div><label for="e-kind">${t('Type')}</label>
         <select id="e-kind">
-          <option value="pay">${isCust ? 'Payment received from customer' : 'Payment made to dealer'}</option>
-          <option value="charge">${isCust ? 'Amount charged to customer' : 'Amount charged by dealer'}</option>
+          <option value="pay">${t(isCust ? 'Payment received from customer' : 'Payment made to dealer')}</option>
+          <option value="charge">${t(isCust ? 'Amount charged to customer' : 'Amount charged by dealer')}</option>
         </select></div>
-      <div><label for="e-amt">Amount</label><input id="e-amt" type="number" step="any" min="0" required></div>
-      <div><label for="e-date">Date</label><input id="e-date" type="date" value="${today()}" required></div>
-      <div><label for="e-note">Note (cash, bank, cheque…)</label><input id="e-note"></div>
-      <div style="flex:0 0 auto"><button class="primary">Save entry</button></div>
+      <div><label for="e-doc">${t('For bill')}</label>
+        <select id="e-doc"><option value="">${t('Oldest bills first (automatic)')}</option>
+          ${open.map((d) => `<option value="${d.id}">${h(d.no)} – ${rs(payInfo(d).due)}</option>`).join('')}</select></div>
+      <div><label for="e-amt">${t('Amount')}</label><input id="e-amt" type="number" step="any" min="0" required></div>
+      <div><label for="e-date">${t('Date')}</label><input id="e-date" type="date" value="${today()}" required></div>
+      <div><label for="e-note">${t('Note (cash, bank, cheque…)')}</label><input id="e-note"></div>
+      <div style="flex:0 0 auto"><button class="primary">${t('Save entry')}</button></div>
     </form>
   </div>
 
   <div class="card">
-    <h2>Khata statement</h2>
+    <h2>${t('Khata statement')}</h2>
     ${rows.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>Date</th><th>Details</th><th class="num">${isCust ? 'Debit (bill)' : 'Debit (paid)'}</th><th class="num">${isCust ? 'Credit (received)' : 'Credit (bill)'}</th><th class="num">Balance</th><th class="no-print"></th></tr></thead>
+      <thead><tr><th>${t('Date')}</th><th>${t('Details')}</th><th class="num">${t(isCust ? 'Debit (bill)' : 'Debit (paid)')}</th><th class="num">${t(isCust ? 'Credit (received)' : 'Credit (bill)')}</th><th class="num">${t('Balance')}</th><th class="no-print"></th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
         <td>${fdate(r.date)}</td>
         <td>${r.link ? `<a href="${r.link}">${h(r.desc)}</a>` : h(r.desc)}</td>
         <td class="num">${r.dr ? rs(r.dr) : ''}</td>
         <td class="num">${r.cr ? rs(r.cr) : ''}</td>
         <td class="num">${rs(r.bal)}</td>
-        <td class="no-print">${r.entryId ? `<button class="small danger" onclick="deleteEntry('${r.entryId}')" aria-label="Delete entry">✕</button>` : ''}</td>
-      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">No entries yet.</div>`}
+        <td class="no-print">${r.entryId ? `<button class="small danger" onclick="deleteEntry('${r.entryId}')" aria-label="${t('Delete')}">✕</button>` : ''}</td>
+      </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${t('No entries yet.')}</div>`}
   </div>
 
   <div class="card no-print">
-    <h2>Edit details</h2>
+    <h2>${t('Edit details')}</h2>
     <form class="row" onsubmit="saveParty(event,'${p.id}')">
-      <div><label for="ep-name">Name</label><input id="ep-name" value="${h(p.name)}" required></div>
-      <div><label for="ep-phone">Phone</label><input id="ep-phone" value="${h(p.phone)}"></div>
-      <div><label for="ep-address">Address</label><input id="ep-address" value="${h(p.address)}"></div>
-      <div><label for="ep-open">Opening balance</label><input id="ep-open" type="number" step="any" value="${h(p.opening)}"></div>
-      <div style="flex:0 0 auto" class="actions"><button class="primary">Save</button>
-        <button type="button" class="danger" onclick="deleteParty('${p.id}')" ${docs.length ? 'disabled title="Has documents"' : ''}>Delete</button></div>
+      <div><label for="ep-name">${t('Name')}</label><input id="ep-name" value="${h(p.name)}" required></div>
+      <div><label for="ep-phone">${t('Phone')}</label><input id="ep-phone" type="tel" value="${h(p.phone)}"></div>
+      <div><label for="ep-address">${t('Address')}</label><input id="ep-address" value="${h(p.address)}"></div>
+      <div><label for="ep-open">${t('Opening balance')}</label><input id="ep-open" type="number" step="any" value="${h(p.opening)}"></div>
+      <div style="flex:0 0 auto" class="actions"><button class="primary">${t('Save')}</button>
+        <button type="button" class="danger" onclick="deleteParty('${p.id}')" ${docs.length ? `disabled title="${t('Has documents')}"` : ''}>${t('Delete')}</button></div>
     </form>
   </div>`;
 }
 window.addEntry = (e, partyId) => {
   e.preventDefault();
-  db.entries.push({ id: uid(), partyId, kind: $('#e-kind').value, amount: num($('#e-amt').value), date: $('#e-date').value, note: $('#e-note').value.trim() });
+  const kind = $('#e-kind').value;
+  const amt = num($('#e-amt').value);
+  const docId = kind === 'pay' ? $('#e-doc').value : '';
+  db.entries.push({ id: uid(), partyId, kind, amount: amt, date: $('#e-date').value, note: $('#e-note').value.trim(), ...(docId ? { docId } : {}) });
+  const p = party(partyId);
+  log(kind === 'pay' ? (p.type === 'customer' ? 'Payment received' : 'Payment made') : 'Amount charged', `${p.name} – ${rs(amt)}`);
   save(); render();
 };
-window.deleteEntry = (id) => { if (!confirm('Delete this entry?')) return; db.entries = db.entries.filter((x) => x.id !== id); save(); render(); };
+window.deleteEntry = (id) => {
+  if (!confirm(t('Delete this entry?'))) return;
+  const x = db.entries.find((y) => y.id === id);
+  db.entries = db.entries.filter((y) => y.id !== id);
+  if (x) log('Deleted khata entry', `${(party(x.partyId) || {}).name || ''} – ${rs(x.amount)}`);
+  save(); render();
+};
 window.saveParty = (e, id) => {
   e.preventDefault();
   const p = party(id);
   p.name = $('#ep-name').value.trim(); p.phone = $('#ep-phone').value.trim();
   p.address = $('#ep-address').value.trim(); p.opening = num($('#ep-open').value);
+  log('Edited ' + p.type, p.name);
   save(); render();
 };
 window.deleteParty = (id) => {
   const p = party(id);
-  if (!confirm(`Delete ${p.name} and all their khata entries?`)) return;
+  if (!confirm(t('Delete {name} and all their khata entries?', { name: p.name }))) return;
   db.parties = db.parties.filter((x) => x.id !== id);
   db.entries = db.entries.filter((x) => x.partyId !== id);
+  log('Deleted ' + p.type, p.name);
   save(); location.hash = `#/parties/${p.type}`;
 };
+
+/* ---------- Activity log ---------- */
+let logSearch = '';
+function logView() {
+  const q = logSearch.toLowerCase();
+  const list = db.log.filter((x) => !q || `${x.action} ${x.detail} ${x.user}`.toLowerCase().includes(q)).slice(0, 500);
+  return `
+  <div class="head"><h1>${t('Activity Log')}</h1></div>
+  <div class="card">
+    <p class="note" style="margin-top:0">${t('Every create, edit, delete and payment is recorded here with date and time. The newest is at the top.')}</p>
+    <div style="margin-bottom:12px"><input placeholder="${t('Search…')}" value="${h(logSearch)}" oninput="logSearch=this.value; rerenderKeepFocus(this)"></div>
+    ${list.length ? `<div class="table-wrap"><table>
+      <thead><tr><th>${t('When')}</th><th>${t('Who')}</th><th>${t('Action')}</th><th>${t('Details')}</th></tr></thead>
+      <tbody>${list.map((x) => `<tr><td style="white-space:nowrap">${ftime(x.at)}</td><td>${h(t(x.user))}</td>
+        <td><span class="tag ${/^Deleted/.test(x.action) ? 'red' : /^Edited|^Changed/.test(x.action) ? 'amber' : ''}">${h(t(x.action))}</span></td><td>${h(x.detail)}</td></tr>`).join('')}</tbody>
+    </table></div>` : `<div class="empty">${t('Nothing recorded yet.')}</div>`}
+  </div>`;
+}
 
 /* ---------- Engineer calculator ---------- */
 const CALC_GROUPS = [
@@ -927,12 +1418,12 @@ const UNITS = {
   'kg': ['wt', 1], 'ton (metric)': ['wt', 1000], 'pound (lb)': ['wt', 0.45359237], 'maund (40 kg)': ['wt', 40],
 };
 
-const inp = (k, label, val = '') => `<div class="field"><label>${label}</label><input data-c="${k}" type="number" step="any" value="${val}"></div>`;
-const sel = (k, label, opts, selected) => `<div class="field"><label>${label}</label><select data-c="${k}">${opts.map((o) => {
-  const [v, t] = Array.isArray(o) ? o : [o, o];
-  return `<option value="${h(v)}" ${String(v) === String(selected) ? 'selected' : ''}>${h(t)}</option>`;
+const inp = (k, label, val = '') => `<div class="field"><label>${t(label)}</label><input data-c="${k}" type="number" step="any" value="${val}"></div>`;
+const sel = (k, label, opts, selected) => `<div class="field"><label>${t(label)}</label><select data-c="${k}">${opts.map((o) => {
+  const [v, txt] = Array.isArray(o) ? o : [o, o];
+  return `<option value="${h(v)}" ${String(v) === String(selected) ? 'selected' : ''}>${h(t(String(txt)))}</option>`;
 }).join('')}</select></div>`;
-const block = (fn, title, body, cls = '') => `<div class="card calc-block ${cls}" data-fn="${fn}"><h2>${title}</h2><div class="row">${body}</div><div class="result"></div></div>`;
+const block = (fn, title, body) => `<div class="card calc-block" data-fn="${fn}"><h2>${t(title)}</h2><div class="row">${body}</div><div class="result"></div></div>`;
 const PF = (v = '0.9') => inp('pf', 'Power factor (1 for heater / bulb)', v);
 
 const CALC_FORMS = {
@@ -975,7 +1466,7 @@ const CALC_FN = {
     return { rows: [
       ['Wet volume', `${fmt(wet)} cft (${fmt(wet * 0.0283168, 3)} m³)`],
       ['Dry volume (×1.54)', `${fmt(dry)} cft`],
-      ['Cement', `${fmt(dry * c / sum / CFT_PER_BAG, 1)} bags (50 kg)`],
+      ['Cement', `${fmt(dry * c / sum / CFT_PER_BAG, 1)} ${t('bags (50 kg)')}`],
       ['Sand', `${fmt(dry * s / sum)} cft`],
       ['Crush / aggregate', `${fmt(dry * a / sum)} cft`],
     ], note: 'Based on 1 cement bag = 1.25 cft. Add 3–5% for wastage.' };
@@ -989,8 +1480,8 @@ const CALC_FN = {
     const r = n('ratio');
     return { rows: [
       ['Wall volume', `${fmt(vol)} cft`],
-      ['Bricks (incl. wastage)', `${fmt(Math.ceil(count * (1 + n('waste') / 100)), 0)} bricks`],
-      ['Cement', `${fmt(mortarDry / (1 + r) / CFT_PER_BAG, 1)} bags`],
+      ['Bricks (incl. wastage)', `${fmt(Math.ceil(count * (1 + n('waste') / 100)), 0)} ${t('bricks')}`],
+      ['Cement', `${fmt(mortarDry / (1 + r) / CFT_PER_BAG, 1)} ${t('bags')}`],
       ['Sand', `${fmt(mortarDry * r / (1 + r))} cft`],
     ], note: 'Standard brick 9 × 4½ × 3 inch with ⅜ inch mortar joint. Subtract doors and windows first.' };
   },
@@ -1014,7 +1505,7 @@ const CALC_FN = {
     return { rows: [
       ['Wet mortar volume', `${fmt(wet)} cft`],
       ['Dry volume (+33%, +20% extra)', `${fmt(dry)} cft`],
-      ['Cement', `${fmt(dry / (1 + r) / CFT_PER_BAG, 1)} bags`],
+      ['Cement', `${fmt(dry / (1 + r) / CFT_PER_BAG, 1)} ${t('bags')}`],
       ['Sand', `${fmt(dry * r / (1 + r))} cft`],
     ] };
   },
@@ -1024,18 +1515,15 @@ const CALC_FN = {
     return { rows: Object.entries(UNITS).filter(([, [g]]) => g === group).map(([name, [, f]]) => [name, fmt(base / f, 4)]),
       note: 'This uses 1 marla = 225 sq ft. Marla size can differ by area.' };
   },
-  // Watts
   watts1(n) { const P = n('V') * n('I') * (n('pf') || 1);
     return { rows: [['Power', `${fmt(P)} W`], ['kW', fmt(P / 1000, 3)], ['kVA', fmt(n('V') * n('I') / 1000, 3)], ['Horse power (HP)', fmt(P / 746)]], note: 'P = V × I × pf' }; },
   watts3(n) { const P = SQ3 * n('V') * n('I') * (n('pf') || 1);
     return { rows: [['Power', `${fmt(P)} W`], ['kW', fmt(P / 1000, 3)], ['kVA', fmt(SQ3 * n('V') * n('I') / 1000, 3)], ['Horse power (HP)', fmt(P / 746)]], note: 'P = √3 × V × I × pf' }; },
   wattsdc(n) { const P = n('V') * n('I');
     return { rows: [['Power', `${fmt(P)} W`], ['kW', fmt(P / 1000, 3)]], note: 'P = V × I' }; },
-  // Ampere
   amps1(n) { const I = n('P') / (n('V') * (n('pf') || 1)); return { rows: ampRows(I), note: 'I = P ÷ (V × pf)' }; },
   amps3(n) { const I = n('P') / (SQ3 * n('V') * (n('pf') || 1)); return { rows: ampRows(I), note: 'I = P ÷ (√3 × V × pf), current in each line' }; },
   ampsdc(n) { const I = n('P') / n('V'); return { rows: ampRows(I), note: 'I = P ÷ V' }; },
-  // Voltage
   volts1(n) { const V = n('P') / (n('I') * (n('pf') || 1)); return { rows: [['Voltage', `${fmt(V)} V`]], note: 'V = P ÷ (I × pf)' }; },
   volts3(n) { const V = n('P') / (SQ3 * n('I') * (n('pf') || 1));
     return { rows: [['Line voltage (phase to phase)', `${fmt(V)} V`], ['Phase voltage (phase to neutral)', `${fmt(V / SQ3)} V`]], note: 'V = P ÷ (√3 × I × pf)' }; },
@@ -1046,7 +1534,7 @@ const CALC_FN = {
     if (has('V') && has('I') && !has('R')) R = V / I;
     else if (has('V') && has('R') && !has('I')) I = V / R;
     else if (has('I') && has('R') && !has('V')) V = I * R;
-    else if (!(has('V') && has('I') && has('R'))) return { rows: [['Result', 'Fill any two boxes and leave one empty']] };
+    else if (!(has('V') && has('I') && has('R'))) return { rows: [['Result', t('Fill any two boxes and leave one empty')]] };
     return { rows: [['Voltage V', `${fmt(V, 3)} V`], ['Current I', `${fmt(I, 3)} A`], ['Resistance R', `${fmt(R, 3)} Ω`], ['Power P = V × I', `${fmt(V * I)} W`]],
       note: 'V = I × R. Leave the box you want to find empty.' };
   },
@@ -1055,9 +1543,9 @@ const CALC_FN = {
 function calcView(tab) {
   if (!ALL_TABS[tab]) tab = 'concrete';
   return `
-  <div class="head"><h1>Engineer Calculator</h1></div>
-  ${CALC_GROUPS.map((g) => `<div class="tab-group"><div class="tab-label">${g.name}</div><div class="tabs">
-    ${Object.entries(g.tabs).map(([k, l]) => `<a class="btn ${k === tab ? 'primary' : ''}" href="#/calc/${k}">${l}</a>`).join('')}
+  <div class="head"><h1>${t('Engineer Calculator')}</h1></div>
+  ${CALC_GROUPS.map((g) => `<div class="tab-group"><div class="tab-label">${t(g.name)}</div><div class="tabs">
+    ${Object.entries(g.tabs).map(([k, l]) => `<a class="btn ${k === tab ? 'primary' : ''}" href="#/calc/${k}">${t(l)}</a>`).join('')}
   </div></div>`).join('')}
   <div id="calc">${CALC_FORMS[tab]()}</div>`;
 }
@@ -1071,8 +1559,8 @@ function bindCalc() {
       let res;
       try { res = fn(n, v); } catch (e) { res = { rows: [['Error', e.message]] }; }
       const clean = (x) => (typeof x === 'string' && /NaN|Infinity/.test(x)) ? '–' : x;
-      $('.result', box).innerHTML = res.rows.map(([a, b]) => `<div><span>${a}</span><b>${clean(b)}</b></div>`).join('')
-        + (res.note ? `<div class="note">${res.note}</div>` : '');
+      $('.result', box).innerHTML = res.rows.map(([a, b]) => `<div><span>${h(t(a))}</span><b dir="ltr">${h(clean(b))}</b></div>`).join('')
+        + (res.note ? `<div class="note">${h(t(res.note))}</div>` : '');
     };
     box.addEventListener('input', run);
     box.addEventListener('change', run);
@@ -1081,69 +1569,80 @@ function bindCalc() {
 }
 
 /* ---------- Settings & backup ---------- */
+function storageUsed() {
+  try { return new Blob([lsGet(KEY) || '']).size; } catch (e) { return 0; }
+}
 function settingsView() {
   const s = db.settings;
   window._logoTmp = s.logo;
+  const used = storageUsed();
+  const pct = Math.min(100, used / (5 * 1024 * 1024) * 100);
   return `
-  <div class="head"><h1>Settings & Backup</h1></div>
+  <div class="head"><h1>${t('Settings & Backup')}</h1></div>
   <form class="card" id="settingsForm" onsubmit="saveSettings(event)">
-    <h2>Company details</h2>
+    <h2>${t('Company details')}</h2>
     <div class="row">
-      <div class="field"><label for="s-company">Company name</label><input id="s-company" value="${h(s.company)}" required></div>
-      <div class="field"><label for="s-tagline">Tagline / slogan</label><input id="s-tagline" value="${h(s.tagline)}" placeholder="e.g. Electrical & Mechanical Works"></div>
-      <div class="field"><label for="s-phone">Phone</label><input id="s-phone" value="${h(s.phone)}"></div>
+      <div class="field"><label for="s-company">${t('Company name')}</label><input id="s-company" value="${h(s.company)}" required></div>
+      <div class="field"><label for="s-tagline">${t('Tagline / slogan')}</label><input id="s-tagline" value="${h(s.tagline)}" placeholder="${t('e.g. Electrical & Mechanical Works')}"></div>
+      <div class="field"><label for="s-phone">${t('Phone')}</label><input id="s-phone" value="${h(s.phone)}"></div>
     </div>
     <div class="row">
-      <div class="field"><label for="s-address">Address</label><input id="s-address" value="${h(s.address)}"></div>
-      <div class="field"><label for="s-email">Email</label><input id="s-email" value="${h(s.email)}"></div>
-      <div class="field"><label for="s-ntn">NTN / Tax number</label><input id="s-ntn" value="${h(s.ntn)}"></div>
+      <div class="field"><label for="s-address">${t('Address')}</label><input id="s-address" value="${h(s.address)}"></div>
+      <div class="field"><label for="s-email">${t('Email')}</label><input id="s-email" value="${h(s.email)}"></div>
+      <div class="field"><label for="s-ntn">${t('NTN / Tax number')}</label><input id="s-ntn" value="${h(s.ntn)}"></div>
     </div>
 
-    <h2 style="margin-top:12px">Invoice design</h2>
+    <h2 style="margin-top:12px">${t('Invoice design')}</h2>
     <div class="row">
       <div class="field">
-        <label>Logo</label>
+        <label>${t('Logo')}</label>
         <div class="actions">
-          <label class="btn" style="margin:0;color:var(--text)">Upload logo<input id="s-logo" type="file" accept="image/*" style="display:none"></label>
-          <button type="button" class="danger" id="s-logo-remove">Remove logo</button>
+          <label class="btn" style="margin:0;color:var(--text)">${t('Upload logo')}<input id="s-logo" type="file" accept="image/*" style="display:none"></label>
+          <button type="button" class="danger" id="s-logo-remove">${t('Remove logo')}</button>
         </div>
       </div>
-      <div class="field"><label for="s-logoSize">Logo size: <b id="s-logoSize-val">${clampLogo(s.logoSize)}</b> px</label>
+      <div class="field"><label for="s-logoSize">${t('Logo size')}: <b id="s-logoSize-val">${clampLogo(s.logoSize)}</b> px</label>
         <input id="s-logoSize" type="range" min="20" max="250" step="5" value="${clampLogo(s.logoSize)}"></div>
-      <div class="field"><label for="s-color">Invoice colour</label><input id="s-color" type="color" value="${safeColor(s.color)}" style="height:42px;padding:4px"></div>
+      <div class="field"><label for="s-color">${t('Invoice colour')}</label><input id="s-color" type="color" value="${safeColor(s.color)}" style="height:42px;padding:4px"></div>
     </div>
     <div class="row">
-      <label class="check"><input type="checkbox" id="s-showName" ${s.showName ? 'checked' : ''}> Show company name next to logo</label>
-      <label class="check"><input type="checkbox" id="s-showSign" ${s.showSign ? 'checked' : ''}> Show signature lines</label>
+      <div class="field"><label for="s-docLang">${t('Invoice language')}</label>
+        <select id="s-docLang"><option value="en" ${s.docLang !== 'ur' ? 'selected' : ''}>English</option><option value="ur" ${s.docLang === 'ur' ? 'selected' : ''}>اردو</option></select></div>
+      <div class="field"><label for="s-currency">${t('Currency sign')}</label><input id="s-currency" value="${h(s.currency)}" maxlength="6"></div>
+      <div class="field"><label for="s-tax">${t('Default tax %')}</label><input id="s-tax" type="number" step="any" value="${h(s.taxPct)}"></div>
     </div>
     <div class="row">
-      <div class="field"><label for="s-currency">Currency sign</label><input id="s-currency" value="${h(s.currency)}" maxlength="6"></div>
-      <div class="field"><label for="s-tax">Default tax %</label><input id="s-tax" type="number" step="any" value="${h(s.taxPct)}"></div>
+      <label class="check"><input type="checkbox" id="s-showName" ${s.showName ? 'checked' : ''}> ${t('Show company name next to logo')}</label>
+      <label class="check"><input type="checkbox" id="s-showSign" ${s.showSign ? 'checked' : ''}> ${t('Show signature lines')}</label>
+      <label class="check"><input type="checkbox" id="s-showWords" ${s.showWords ? 'checked' : ''}> ${t('Show amount in words')}</label>
     </div>
-    <div class="field"><label for="s-bank">Bank / payment details (printed on invoices)</label><textarea id="s-bank" placeholder="Bank: …&#10;Account title: …&#10;IBAN: …">${h(s.bank)}</textarea></div>
-    <div class="field"><label for="s-terms">Terms & conditions</label><textarea id="s-terms">${h(s.terms)}</textarea></div>
-    <div class="field"><label for="s-footer">Footer line</label><input id="s-footer" value="${h(s.footer)}"></div>
+    <div class="field"><label for="s-bank">${t('Bank / payment details (printed on invoices)')}</label><textarea id="s-bank" placeholder="Bank: …&#10;Account title: …&#10;IBAN: …">${h(s.bank)}</textarea></div>
+    <div class="field"><label for="s-terms">${t('Terms & conditions')}</label><textarea id="s-terms">${h(s.terms)}</textarea></div>
+    <div class="field"><label for="s-footer">${t('Footer line')}</label><input id="s-footer" value="${h(s.footer)}"></div>
 
-    <label>Preview</label>
+    <label>${t('Preview')}</label>
     <div class="doc preview" id="s-preview"></div>
 
-    <h2 style="margin-top:16px">Login PINs</h2>
+    <h2 style="margin-top:16px">${t('Login PINs')}</h2>
     <div class="row">
-      <div class="field"><label for="s-pin-admin">Admin PIN (everything)</label><input id="s-pin-admin" value="${h(s.pins.admin)}" required></div>
-      <div class="field"><label for="s-pin-office">Office PIN (business, stock & khata)</label><input id="s-pin-office" value="${h(s.pins.office)}" required></div>
-      <div class="field"><label for="s-pin-engineer">Engineer PIN (calculator only)</label><input id="s-pin-engineer" value="${h(s.pins.engineer)}" required></div>
+      <div class="field"><label for="s-pin-admin">${t('Admin PIN (everything)')}</label><input id="s-pin-admin" value="${h(s.pins.admin)}" required></div>
+      <div class="field"><label for="s-pin-office">${t('Office PIN (business, stock & khata)')}</label><input id="s-pin-office" value="${h(s.pins.office)}" required></div>
+      <div class="field"><label for="s-pin-engineer">${t('Engineer PIN (calculator only)')}</label><input id="s-pin-engineer" value="${h(s.pins.engineer)}" required></div>
     </div>
-    <button class="primary">Save settings</button>
+    <button class="primary">${t('Save settings')}</button>
   </form>
 
   <div class="card">
-    <h2>Backup</h2>
-    <p class="muted">Everything you make is saved automatically on this device, even if you close the app. A backup file keeps it safe if the phone is lost or the browser data is cleared. The app reminds you every week.</p>
-    <p><b>Last backup:</b> ${s.lastBackup ? `${fdate(s.lastBackup)} (${daysSince(s.lastBackup)} days ago)` : 'never'}</p>
-    <div class="actions">
-      <button class="primary" onclick="exportData()">Download backup</button>
-      <label class="btn" style="margin:0;color:var(--text)">Restore from backup<input type="file" accept="application/json,.json" style="display:none" onchange="importData(this)"></label>
-      <button class="danger" onclick="resetData()">Delete all data</button>
+    <h2>${t('Backup')}</h2>
+    <p class="muted">${t('Everything you make is saved automatically on this device, even if you close the app. A backup file keeps it safe if the phone is lost or the browser data is cleared. The app reminds you every week.')}</p>
+    <p><b>${t('Last backup:')}</b> ${s.lastBackup ? `${fdate(s.lastBackup)} (${t('{n} days ago', { n: daysSince(s.lastBackup) })})` : t('never')}</p>
+    <p><b>${t('Storage used:')}</b> ${fmt(used / 1024, 0)} KB / 5,120 KB</p>
+    <div class="meter"><div style="width:${pct}%" class="${pct > 80 ? 'bad' : ''}"></div></div>
+    ${pct > 80 ? `<p class="error">${t('Storage is almost full. Remove the logo or make it smaller, and download a backup.')}</p>` : ''}
+    <div class="actions" style="margin-top:12px">
+      <button class="primary" onclick="exportData()">${t('Download backup')}</button>
+      <label class="btn" style="margin:0;color:var(--text)">${t('Restore from backup')}<input type="file" accept="application/json,.json" style="display:none" onchange="importData(this)"></label>
+      <button class="danger" onclick="resetData()">${t('Delete all data')}</button>
     </div>
   </div>`;
 }
@@ -1154,7 +1653,8 @@ function readSettingsForm() {
     company: $('#s-company').value.trim(), tagline: $('#s-tagline').value.trim(), phone: $('#s-phone').value.trim(),
     address: $('#s-address').value.trim(), email: $('#s-email').value.trim(), ntn: $('#s-ntn').value.trim(),
     logo: window._logoTmp || '', logoSize: clampLogo($('#s-logoSize').value), color: safeColor($('#s-color').value),
-    showName: $('#s-showName').checked, showSign: $('#s-showSign').checked,
+    showName: $('#s-showName').checked, showSign: $('#s-showSign').checked, showWords: $('#s-showWords').checked,
+    docLang: $('#s-docLang').value === 'ur' ? 'ur' : 'en',
     currency: $('#s-currency').value.trim() || 'Rs', taxPct: num($('#s-tax').value),
     bank: $('#s-bank').value, terms: $('#s-terms').value, footer: $('#s-footer').value.trim(),
   };
@@ -1163,11 +1663,16 @@ function readSettingsForm() {
 function bindSettings() {
   const preview = () => {
     const s = readSettingsForm();
+    const L = (x, vars) => tr(s.docLang, x, vars);
     $('#s-logoSize-val').textContent = s.logoSize;
-    $('#s-preview').style.setProperty('--doc', s.color);
-    $('#s-preview').innerHTML = docHeader(s, 'Invoice', 'INV-0001', today())
-      + `<table class="doc-table" style="margin-top:8px"><thead><tr><th>#</th><th>Description</th><th class="num">Amount</th></tr></thead>
+    const box = $('#s-preview');
+    box.style.setProperty('--doc', s.color);
+    box.dir = s.docLang === 'ur' ? 'rtl' : 'ltr';
+    box.lang = s.docLang;
+    box.innerHTML = docHeader(s, L('Invoice'), 'INV-0001', today(), L)
+      + `<table class="doc-table" style="margin-top:8px"><thead><tr><th>#</th><th>${L('Description')}</th><th class="num">${L('Amount')}</th></tr></thead>
          <tbody><tr><td>1</td><td>Sample item</td><td class="num">${h(s.currency)} 1,000</td></tr></tbody></table>`
+      + (s.showWords ? `<div class="words"><b>${L('Amount in words:')}</b> <span dir="ltr">${h(amountWords(1000))}</span></div>` : '')
       + (s.footer ? `<div class="doc-footer">${h(s.footer)}</div>` : '');
   };
   $('#settingsForm').addEventListener('input', preview);
@@ -1179,16 +1684,18 @@ function bindSettings() {
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        // Shrink big photos so they don't fill up the device storage.
-        const max = 600;
+        const max = 500;
         const scale = Math.min(1, max / Math.max(img.width, img.height));
         const c = document.createElement('canvas');
         c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        window._logoTmp = c.toDataURL('image/png');
+        const png = c.toDataURL('image/png');
+        const jpg = c.toDataURL('image/jpeg', 0.85);
+        // Use the smaller file unless the image has transparency we would lose
+        window._logoTmp = (/png|gif|webp|svg/i.test(file.type) || png.length <= jpg.length) && png.length < 400000 ? png : jpg;
         preview();
       };
-      img.onerror = () => alert('Could not read this image. Please try a PNG or JPG.');
+      img.onerror = () => alert(t('Could not read this image. Please try a PNG or JPG.'));
       img.src = reader.result;
     };
     reader.readAsDataURL(file);
@@ -1201,11 +1708,14 @@ window.saveSettings = (e) => {
   e.preventDefault();
   const s = readSettingsForm();
   s.pins = { admin: $('#s-pin-admin').value.trim(), office: $('#s-pin-office').value.trim(), engineer: $('#s-pin-engineer').value.trim() };
+  const pinsChanged = JSON.stringify(s.pins) !== JSON.stringify(db.settings.pins);
   db.settings = s;
-  save(); render(); alert('Settings saved.');
+  log('Changed settings', pinsChanged ? 'PINs changed' : '');
+  save(); render(); alert(t('Settings saved.'));
 };
 window.exportData = () => {
   db.settings.lastBackup = today();
+  log('Downloaded backup', '');
   save();
   const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
@@ -1222,18 +1732,22 @@ window.importData = (input) => {
   reader.onload = () => {
     try {
       const d = JSON.parse(reader.result);
-      if (!d || !Array.isArray(d.docs) || !Array.isArray(d.parties)) throw new Error('Not a valid backup file');
-      if (!confirm('Replace all current data with this backup?')) return;
+      if (!d || !Array.isArray(d.docs) || !Array.isArray(d.parties)) throw new Error(t('Not a valid backup file'));
+      if (!confirm(t('Replace all current data with this backup?'))) return;
       localStorage.setItem(KEY, JSON.stringify(d));
-      db = load(); render(); alert('Backup restored.');
-    } catch (e) { alert('Could not restore: ' + e.message); }
+      db = load(); _alloc = null;
+      log('Restored backup', file.name); save();
+      render(); alert(t('Backup restored.'));
+    } catch (e) { alert(t('Could not restore:') + ' ' + e.message); }
   };
   reader.readAsText(file);
 };
 window.resetData = () => {
-  if (!confirm('Delete ALL data on this device? Download a backup first!')) return;
-  if (prompt('Type DELETE to confirm') !== 'DELETE') return;
-  db = structuredClone(DEFAULT_DB); db.settings.firstUse = today(); save(); render();
+  if (!confirm(t('Delete ALL data on this device? Download a backup first!'))) return;
+  if (prompt(t('Type DELETE to confirm')) !== 'DELETE') return;
+  db = structuredClone(DEFAULT_DB); db.settings.firstUse = today();
+  log('Deleted all data', '');
+  save(); render();
 };
 
 /* Some previews (sandboxed frames) block normal form submission and links,
@@ -1262,5 +1776,11 @@ document.addEventListener('keydown', (e) => {
   submitForm(el.form);
 }, true);
 
+/* Offline support: when served from a website, cache the app so it opens without internet. */
+if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
+  window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
+}
+
+window.t = t;
 window.addEventListener('hashchange', render);
 render();

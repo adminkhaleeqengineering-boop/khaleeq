@@ -1,35 +1,41 @@
 # Khaleeq Engineering App
 
-A web app for phone and computer. It covers:
+A web app for phone and computer, in **English and اردو**. It covers:
 
-- **Quotations, Estimates, Invoices, Sales, Purchases**: create, edit any time (Edit button in lists and on each document), print or save as PDF
-- **Inventory / Stock**: products with sale and purchase price; purchases add stock, invoices and sales remove it; low-stock alerts on the dashboard
-- **Customer Khata**: what each customer owes (baqaya), payments received, printable statement
-- **Dealer Khata**: what you owe each dealer, payments made
-- **Engineer Calculator**: civil (concrete, brick wall, steel bars, plaster, unit converter) and electrical (find watts, ampere and voltage for single phase, three phase and DC, plus Ohm's law)
-- **Separate logins**:
-  - Admin: everything, plus settings and backup
-  - Office: business pages and khata
-  - Engineer: calculator only
+- **Quotations, Estimates, Invoices, Sales, Purchases**: create, edit any time, print or save as PDF, and send on **WhatsApp**
+  - Amount in words (Rupees … Only) and a Paid / Partly paid / Unpaid stamp
+  - Quotation status: Pending, Accepted, Rejected; one click turns a quotation into an invoice
+- **Payments linked to invoices**: a payment in the khata marks invoices Paid automatically (oldest first, or choose the bill)
+- **Inventory / Stock**: purchases add stock and invoices remove it, with low-stock alerts; you cannot sell more than you have
+- **Customer and Dealer Khata**: balances (baqaya), unpaid bills, printable statement, WhatsApp statement
+- **Expenses**: rent, salary, fuel and more, by month and category
+- **Reports & Profit**: sales, cost of goods, gross and net profit, cash flow, and product-wise, customer-wise and expense-wise reports for any dates
+- **Activity log**: who created, edited or deleted what, and when
+- **Engineer Calculator**:
+  - Civil: concrete, brick wall, steel bars, plaster, unit converter
+  - Electrical: find watts, ampere and voltage for single phase, three phase and DC, plus Ohm's law
+- **Invoice design**: logo with adjustable size, colour, tagline, bank details, terms, footer, and printing in English or Urdu
+- **Auto save and offline**: every change is saved on the device at once, half-finished invoices are kept as drafts, and the app works without internet once opened from the website
+- **Install on phone**: home-screen icon when opened from the website
+- **Weekly backup reminder**
 
-- **Invoice design**: logo upload with adjustable size, tagline, colour, currency sign, bank details, terms, footer, signature lines
-- **Auto save**: every change is saved on the device immediately, and half-finished invoices are kept as drafts
-- **Weekly backup reminder** on the dashboard
+## Logins (Phase 1)
 
-## Starting PINs (change these in Settings & Backup)
+| Login    | Sees                          | Starting PIN |
+|----------|-------------------------------|--------------|
+| Admin    | Everything                    | 1234         |
+| Office   | Business, stock, khata        | 1111         |
+| Engineer | Calculator only               | 2222         |
 
-| Login    | PIN  |
-|----------|------|
-| Admin    | 1234 |
-| Office   | 1111 |
-| Engineer | 2222 |
+Change the PINs in **Settings & Backup**. Phase 2 replaces PINs with a personal login for each user and syncs data online (Supabase).
+
+## Files
+
+- `index.html`, `app.js`, `i18n.js` (Urdu text), `styles.css`: the app
+- `manifest.webmanifest`, `sw.js`, `icon-*.png`: install on phone and offline use
+- `khaleeq-app.html`: the whole app in one file, made with `python3 build.py`
 
 ## Important
 
-Data is saved in the browser on each device, so it does not sync between devices yet.
+Until Phase 2, data is saved in the browser on each device and does not sync between devices.
 Use **Settings & Backup → Download backup**. The app reminds you every week.
-The PINs only separate what each person sees. They are not strong security.
-
-## Run it
-
-Open `index.html` in a browser, or host it free with GitHub Pages.

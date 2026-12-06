@@ -432,16 +432,27 @@ function docTotals(d) {
  * Payments recorded for a specific document go to that document first.
  * Any other payment pays the oldest open bill first (opening balance,
  * manual charges and documents, by date). */
+/* Money direction. 'in' = the party pays us (invoice, sale). 'out' = we pay the party (purchase).
+ * A dealer can have both: we buy from them (purchase) and we also sell to them (invoice). */
+const flowOf = (kind) => (kind === 'purchase' ? 'out' : 'in');
+const naturalFlow = (p) => (p.type === 'customer' ? 'in' : 'out');
+const isPayEntry = (e) => e.kind === 'pay' || e.kind === 'recv';
+/* 'pay' means: customer → payment received, dealer → payment made. 'recv' = payment received from a dealer. */
+const entryFlow = (p, e) => (e.kind === 'recv' ? 'in' : naturalFlow(p));
+const payKind = (p, flow) => (p.type === 'dealer' && flow === 'in' ? 'recv' : 'pay');
+
 function allocations() {
   if (_alloc) return _alloc;
   const map = {};
   db.parties.forEach((p) => {
-    const kinds = p.type === 'customer' ? ['invoice', 'sale'] : ['purchase'];
-    const docs = db.docs.filter((d) => d.partyId === p.id && kinds.includes(d.kind)).sort(byDate);
+  const left = {};
+  ['in', 'out'].forEach((flow) => {
+    const natural = flow === naturalFlow(p);
+    const docs = db.docs.filter((d) => d.partyId === p.id && KINDS[d.kind].ledger && flowOf(d.kind) === flow).sort(byDate);
     const due = {};
     docs.forEach((d) => { due[d.id] = Math.max(0, docTotals(d).due); map[d.id] = 0; });
-    let pool = num(p.opening) < 0 ? -num(p.opening) : 0;
-    db.entries.filter((e) => e.partyId === p.id && e.kind === 'pay').forEach((e) => {
+    let pool = natural && num(p.opening) < 0 ? -num(p.opening) : 0;
+    db.entries.filter((e) => e.partyId === p.id && isPayEntry(e) && entryFlow(p, e) === flow).forEach((e) => {
       let amt = num(e.amount);
       if (e.docId && due[e.docId] !== undefined) {
         const use = Math.min(amt, due[e.docId]);
@@ -450,17 +461,31 @@ function allocations() {
       pool += amt;
     });
     const debts = [];
-    if (num(p.opening) > 0) debts.push({ date: '', amt: num(p.opening) });
-    db.entries.filter((e) => e.partyId === p.id && e.kind === 'charge').forEach((e) => debts.push({ date: e.date, id: '', amt: num(e.amount) }));
+    if (natural && num(p.opening) > 0) debts.push({ date: '', amt: num(p.opening) });
+    if (natural) db.entries.filter((e) => e.partyId === p.id && e.kind === 'charge').forEach((e) => debts.push({ date: e.date, id: '', amt: num(e.amount) }));
     docs.forEach((d) => debts.push({ date: d.date, id: d.id, doc: true }));
     debts.sort((x, y) => (x.date || '').localeCompare(y.date || ''));
     for (const x of debts) {
-      if (pool <= 0.004) break;
       const need = x.doc ? due[x.id] : x.amt;
       const use = Math.min(pool, need);
       pool -= use;
       if (x.doc) { due[x.id] -= use; map[x.id] += use; }
+      x.rest = need - use;
     }
+    left[flow] = debts.filter((x) => x.rest > 0.004);
+  });
+  // A dealer we both buy from and sell to: what we owe them and what they owe us cancel out (set-off),
+  // oldest bills first, the same way the khata balance shows it.
+  let setoff = Math.min(...['in', 'out'].map((f) => left[f].reduce((s, x) => s + x.rest, 0)));
+  if (setoff > 0.004) ['in', 'out'].forEach((f) => {
+    let pool = setoff;
+    for (const x of left[f]) {
+      if (pool <= 0.004) break;
+      const use = Math.min(pool, x.rest);
+      pool -= use;
+      if (x.doc) map[x.id] += use;
+    }
+  });
   });
   _alloc = map;
   return map;
@@ -519,7 +544,7 @@ function ledger(p) {
   db.docs.filter((d) => d.partyId === p.id && KINDS[d.kind].ledger).forEach((d) => {
     const tt = docTotals(d);
     const label = `${t(KINDS[d.kind].label)} ${d.no}`;
-    if (isCust) {
+    if (flowOf(d.kind) === 'in') {
       rows.push({ date: d.date, desc: label, dr: tt.total, cr: 0, link: `#/doc/view/${d.id}` });
       if (tt.paid) rows.push({ date: d.date, desc: t('Received with {no}', { no: d.no }), dr: 0, cr: tt.paid, link: `#/doc/view/${d.id}` });
     } else {
@@ -529,12 +554,14 @@ function ledger(p) {
   });
   db.entries.filter((e) => e.partyId === p.id).forEach((e) => {
     const amt = num(e.amount);
-    const isPay = e.kind === 'pay';
+    const isPay = isPayEntry(e);
+    const fin = entryFlow(p, e) === 'in';
     const linked = e.docId && db.docs.find((d) => d.id === e.docId);
-    const desc = t(isCust ? (isPay ? 'Payment received' : 'Amount charged') : (isPay ? 'Payment made' : 'Amount charged'))
+    const desc = t(isPay ? (fin ? 'Payment received' : 'Payment made') : 'Amount charged')
       + (linked ? ` (${linked.no})` : '') + (e.note ? ` – ${e.note}` : '');
-    const dr = isCust ? (isPay ? 0 : amt) : (isPay ? amt : 0);
-    const cr = isCust ? (isPay ? amt : 0) : (isPay ? 0 : amt);
+    // Debit = they owe us more / we paid them. Credit = we owe them more / they paid us.
+    const dr = isPay ? (fin ? 0 : amt) : (isCust ? amt : 0);
+    const cr = isPay ? (fin ? amt : 0) : (isCust ? 0 : amt);
     rows.push({ date: e.date, desc, dr, cr, entryId: e.id });
   });
   rows.sort((a, b) => (a.date || '').localeCompare(b.date || ''));
@@ -658,11 +685,11 @@ function denied() { return `<div class="card">${t('You do not have access to thi
 const notFound = () => `<div class="card">${t('Page not found.')}</div>`;
 
 function route(p) {
-  const [page, a, b] = p;
+  const [page, a, b, c] = p;
   switch (page) {
     case 'dash':      return can(BIZ) ? dashView() : denied();
     case 'list':      return can(BIZ) && KINDS[a] ? listView(a) : denied();
-    case 'doc':       return can(BIZ) ? (a === 'view' ? docView(b) : docEdit(a, b)) : denied();
+    case 'doc':       return can(BIZ) ? (a === 'view' ? docView(b) : docEdit(a, b, c)) : denied();
     case 'parties':   return can(BIZ) ? partiesView(a) : denied();
     case 'party':     return can(BIZ) ? partyView(a) : denied();
     case 'inventory': return can(BIZ) ? inventoryView(a === 'low') : denied();
@@ -907,7 +934,8 @@ window.setUserRole = async (id, newRole) => {
 /* ---------- Dashboard ---------- */
 function dashView() {
   const rep = computeReport(monthStart(), today());
-  const receivable = db.parties.filter((p) => p.type === 'customer').reduce((s, p) => s + Math.max(0, ledger(p).balance), 0);
+  // Dealers we sold to (invoice) and who owe us more than we owe them are counted as "to receive".
+  const receivable = db.parties.reduce((s, p) => s + Math.max(0, p.type === 'customer' ? ledger(p).balance : -ledger(p).balance), 0);
   const payable = db.parties.filter((p) => p.type === 'dealer').reduce((s, p) => s + Math.max(0, ledger(p).balance), 0);
   const recent = [...db.docs].sort((a, b) => byDate(b, a)).slice(0, 8);
   const low = db.products.filter(isLow);
@@ -923,7 +951,7 @@ function dashView() {
     </div>
   </div>
   <div class="stats">
-    <div class="stat"><div class="label">${t('To receive from customers (baqaya)')}</div><div class="value pos">${rs(receivable)}</div><div class="sub">${t('{n} invoices not fully paid', { n: unpaid })}</div></div>
+    <div class="stat"><div class="label">${t('To receive (baqaya)')}</div><div class="value pos">${rs(receivable)}</div><div class="sub">${t('{n} invoices not fully paid', { n: unpaid })}</div></div>
     <div class="stat"><div class="label">${t('To pay to dealers')}</div><div class="value">${rs(payable)}</div></div>
     <div class="stat"><div class="label">${t('Sales this month')}</div><div class="value">${rs(rep.salesNet + rep.tax)}</div></div>
     <div class="stat"><div class="label">${t('Expenses this month')}</div><div class="value">${rs(rep.expenses)}</div></div>
@@ -951,7 +979,7 @@ function docTable(list, showKind) {
       const isLedger = KINDS[d.kind].ledger;
       return `<tr class="click" onclick="go('#/doc/view/${d.id}')">
         ${showKind ? `<td><span class="tag">${t(KINDS[d.kind].label)}</span></td>` : ''}
-        <td>${h(d.no)}</td><td>${fdate(d.date)}</td><td>${h(p ? p.name : '-')}</td>
+        <td>${h(d.no)}</td><td>${fdate(d.date)}</td><td>${h(p ? p.name : '-')}${p && p.type === 'dealer' && d.kind !== 'purchase' ? ` <span class="tag">${t('Dealer')}</span>` : ''}</td>
         <td class="num">${rs(pi.total)}</td>
         <td class="num">${isLedger ? (pi.due > 0.004 ? `<span class="pos">${rs(pi.due)}</span>` : rs(0)) : '<span class="muted">–</span>'}</td>
         <td>${isLedger ? statusTag(pi.status) : quoteTag(d)}</td>
@@ -992,26 +1020,32 @@ window.rerenderKeepFocus = (el) => {
 };
 
 /* ---------- Document editor (with automatic draft saving) ---------- */
-function docEdit(mode, arg) {
+/* Which khata a document can go to: purchases → dealers; invoices, sales, quotations → customers or dealers. */
+const partyTypesFor = (kind) => (KINDS[kind].party === 'dealer' ? ['dealer'] : ['customer', 'dealer']);
+
+function docEdit(mode, arg, forParty) {
   let d;
+  const fp = mode === 'new' && forParty ? party(forParty) : null;
   if (mode === 'new') {
     if (!KINDS[arg]) return denied();
-    d = { id: '', kind: arg, no: '(new)', date: today(), partyId: '', items: [{ desc: '', qty: 1, unit: '', rate: '' }],
+    d = { id: '', kind: arg, no: '(new)', date: today(), partyId: fp && partyTypesFor(arg).includes(fp.type) ? fp.id : '', items: [{ desc: '', qty: 1, unit: '', rate: '' }],
       discount: 0, taxPct: db.settings.taxPct || 0, paid: 0, notes: '' };
   } else if (mode === 'edit') {
     d = db.docs.find((x) => x.id === arg);
     if (!d) return `<div class="card">${t('Document not found.')}</div>`;
   } else return notFound();
 
-  const draftKey = DRAFT_PREFIX + (d.id || 'new-' + d.kind);
+  const draftKey = DRAFT_PREFIX + (d.id || 'new-' + d.kind + (d.partyId ? '-' + d.partyId : ''));
   let draft = null;
   try { draft = JSON.parse(lsGet(draftKey) || 'null'); } catch (e) { draft = null; }
   if (draft && draft.kind === d.kind) d = draft; else draft = null;
 
   const k = KINDS[d.kind];
   const p = party(d.partyId);
-  const partyList = db.parties.filter((x) => x.type === k.party);
+  const types = partyTypesFor(d.kind);
+  const partyList = db.parties.filter((x) => types.includes(x.type)).sort((a, b) => a.name.localeCompare(b.name));
   const pf = (f) => draft && draft['_' + f] !== undefined ? draft['_' + f] : (p ? p[f] : '');
+  const ptype = (draft && types.includes(draft._ptype) && draft._ptype) || (p && p.type) || types[0];
   window._editing = structuredClone(d);
   window._draftKey = draftKey;
   const cur = h(db.settings.currency);
@@ -1021,15 +1055,22 @@ function docEdit(mode, arg) {
   ${draft ? `<div class="banner no-print"><span>✔ ${t('Your unsaved changes were restored automatically.')}</span><button type="button" class="small" onclick="discardDraft()">${t('Discard changes')}</button></div>` : ''}
   <form id="docForm" class="card">
     <div class="row">
+      ${types.length > 1 ? `<div class="field" style="flex:0 1 190px">
+        <label for="f-ptype">${t('Bill to')}</label>
+        <select id="f-ptype">
+          <option value="customer" ${ptype === 'customer' ? 'selected' : ''}>${t('Customer (Customer Khata)')}</option>
+          <option value="dealer" ${ptype === 'dealer' ? 'selected' : ''}>${t('Dealer (Dealer Khata)')}</option>
+        </select></div>` : ''}
       <div class="field">
-        <label for="f-party">${k.party === 'dealer' ? t('Dealer / Supplier name') : t('Customer name')}</label>
+        <label for="f-party" id="f-party-label">${ptype === 'dealer' ? t('Dealer / Supplier name') : t('Customer name')}</label>
         <input id="f-party" list="partyList" value="${h(pf('name'))}" required autocomplete="off" placeholder="${t('Type a name')}">
-        <datalist id="partyList">${partyList.map((x) => `<option value="${h(x.name)}">`).join('')}</datalist>
+        <datalist id="partyList">${partyList.map((x) => `<option value="${h(x.name)}">${types.length > 1 ? t(x.type === 'dealer' ? 'Dealer' : 'Customer') : ''}</option>`).join('')}</datalist>
       </div>
       <div class="field"><label for="f-phone">${t('Phone')}</label><input id="f-phone" type="tel" value="${h(pf('phone'))}"></div>
       <div class="field"><label for="f-date">${t('Date')}</label><input id="f-date" type="date" value="${h(d.date)}" required></div>
     </div>
     <div class="field"><label for="f-address">${t('Address')}</label><input id="f-address" value="${h(pf('address'))}"></div>
+    <p class="note" id="khataNote" style="margin-top:-4px">${k.ledger ? '📒 ' + t(ptype === 'dealer' ? 'This bill will be added to the Dealer Khata of this name automatically.' : 'This bill will be added to the Customer Khata of this name automatically.') : ''}</p>
 
     <h3 style="margin-top:8px">${t('Items')}</h3>
     <p class="note" style="margin-top:-6px">${t('Start typing a product name to pick it from your inventory. Stock updates automatically.')}</p>
@@ -1053,7 +1094,7 @@ function docEdit(mode, arg) {
 
     <div class="actions">
       <button class="primary">${t('Save')}</button>
-      <a class="btn" href="${d.id ? `#/doc/view/${d.id}` : `#/list/${d.kind}`}" onclick="clearDraft()">${t('Cancel')}</a>
+      <a class="btn" href="${d.id ? `#/doc/view/${d.id}` : fp ? `#/party/${fp.id}` : `#/list/${d.kind}`}" onclick="clearDraft()">${t('Cancel')}</a>
     </div>
   </form>`;
 }
@@ -1097,6 +1138,12 @@ function bindDocEdit() {
         <td><button type="button" class="small danger" data-del="${i}" aria-label="${t('Remove item')}">✕</button></td>
       </tr>`).join('');
   };
+  const curType = () => ($('#f-ptype') ? $('#f-ptype').value : KINDS[d.kind].party);
+  const showType = () => {
+    const dealer = curType() === 'dealer';
+    $('#f-party-label').textContent = dealer ? t('Dealer / Supplier name') : t('Customer name');
+    if (KINDS[d.kind].ledger) $('#khataNote').textContent = '📒 ' + t(dealer ? 'This bill will be added to the Dealer Khata of this name automatically.' : 'This bill will be added to the Customer Khata of this name automatically.');
+  };
   const collect = () => {
     d.discount = $('#f-discount').value;
     d.taxPct = $('#f-tax').value;
@@ -1106,7 +1153,7 @@ function bindDocEdit() {
   };
   const saveDraft = () => {
     collect();
-    lsSet(window._draftKey, JSON.stringify({ ...d, _name: $('#f-party').value, _phone: $('#f-phone').value, _address: $('#f-address').value }));
+    lsSet(window._draftKey, JSON.stringify({ ...d, _name: $('#f-party').value, _phone: $('#f-phone').value, _address: $('#f-address').value, _ptype: curType() }));
   };
   const checkStock = () => {
     const probs = stockProblems(d);
@@ -1159,8 +1206,16 @@ function bindDocEdit() {
   $('#docForm').addEventListener('input', saveDraft);
   $('#docForm').addEventListener('change', saveDraft);
 
+  if ($('#f-ptype')) $('#f-ptype').addEventListener('change', showType);
   $('#f-party').addEventListener('change', () => {
-    const p = db.parties.find((x) => x.type === KINDS[d.kind].party && x.name.toLowerCase() === $('#f-party').value.trim().toLowerCase());
+    const name = $('#f-party').value.trim().toLowerCase();
+    const same = (x) => x.name.toLowerCase() === name;
+    // Prefer the chosen khata; if the name is only in the other khata, switch to it.
+    let p = db.parties.find((x) => x.type === curType() && same(x));
+    if (!p && $('#f-ptype')) {
+      p = db.parties.find((x) => partyTypesFor(d.kind).includes(x.type) && same(x));
+      if (p) { $('#f-ptype').value = p.type; showType(); }
+    }
     if (p) { $('#f-phone').value = p.phone || ''; $('#f-address').value = p.address || ''; saveDraft(); }
   });
 
@@ -1179,7 +1234,7 @@ function bindDocEdit() {
     doc.discount = num(doc.discount); doc.taxPct = num(doc.taxPct); doc.paid = num(doc.paid);
     if (!doc.items.length) { alert(t('Please add at least one item.')); return; }
 
-    const type = KINDS[d.kind].party;
+    const type = curType();
     let p = db.parties.find((x) => x.type === type && x.name.toLowerCase() === name.toLowerCase());
     if (!p) { p = { id: uid(), type, name, phone: '', address: '', opening: 0 }; db.parties.push(p); log('Added ' + type, name); }
     if ($('#f-phone').value.trim()) p.phone = $('#f-phone').value.trim();
@@ -1239,6 +1294,7 @@ function docView(id) {
     <div class="card no-print">
       <div class="row" style="align-items:center;margin-bottom:${pi.due > 0.004 ? '12px' : '0'}">
         <div style="flex:0 0 auto"><b>${t('Status')}:</b> ${statusTag(pi.status)}</div>
+        <div style="flex:0 0 auto">${p.id ? `<a href="#/party/${p.id}">📒 ${t(p.type === 'dealer' ? 'In Dealer Khata' : 'In Customer Khata')}: <b>${h(p.name)}</b></a>` : ''}</div>
         <div class="muted" style="flex:1 1 auto">${t(d.kind === 'purchase' ? 'Paid' : 'Received')}: ${rs(pi.received)}${pi.later ? ` (${t('incl. {amt} from khata', { amt: rs(pi.later) })})` : ''} · ${t('Remaining')}: <b>${rs(pi.due)}</b></div>
       </div>
       ${pi.due > 0.004 ? `<form class="row" onsubmit="payDoc(event,'${d.id}')">
@@ -1256,6 +1312,7 @@ function docView(id) {
       <a class="btn primary" href="#/doc/edit/${d.id}">✏ ${t('Edit')}</a>
       <button onclick="window.print()">${t('Print / Save PDF')}</button>
       ${wa ? `<a class="btn wa" href="${h(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : `<button class="wa" onclick="alert(t('Add a phone number for this party first (Edit → Phone).'))">WhatsApp</button>`}
+      ${p.id ? `<a class="btn" href="#/party/${p.id}">📒 ${t('Open khata')}</a>` : ''}
       ${isQuote ? `<button onclick="convertDoc('${d.id}')">${t('Make Invoice from this')}</button>` : ''}
       <button class="danger" onclick="deleteDoc('${d.id}')">${t('Delete')}</button>
     </div>
@@ -1296,7 +1353,7 @@ window.payDoc = (e, id) => {
   const d = db.docs.find((x) => x.id === id);
   const amt = num($('#pd-amt').value);
   if (!d || amt <= 0) return;
-  db.entries.push({ id: uid(), partyId: d.partyId, docId: d.id, kind: 'pay', amount: amt, date: $('#pd-date').value, note: $('#pd-note').value.trim() });
+  db.entries.push({ id: uid(), partyId: d.partyId, docId: d.id, kind: payKind(party(d.partyId) || {}, flowOf(d.kind)), amount: amt, date: $('#pd-date').value, note: $('#pd-note').value.trim() });
   log(d.kind === 'purchase' ? 'Payment made' : 'Payment received', `${d.no} – ${(party(d.partyId) || {}).name || ''} – ${rs(amt)}`);
   save(); render();
 };
@@ -1551,10 +1608,10 @@ function computeReport(from, to) {
       r.purchases += tt.total; r.paidOut += tt.paid;
     }
   });
-  db.entries.filter((e) => e.kind === 'pay' && inR(e.date)).forEach((e) => {
+  db.entries.filter((e) => isPayEntry(e) && inR(e.date)).forEach((e) => {
     const p = party(e.partyId);
     if (!p) return;
-    if (p.type === 'customer') r.received += num(e.amount); else r.paidOut += num(e.amount);
+    if (entryFlow(p, e) === 'in') r.received += num(e.amount); else r.paidOut += num(e.amount);
   });
   db.expenses.filter((x) => inR(x.date)).forEach((x) => {
     r.expenses += num(x.amount); r.paidOut += num(x.amount);
@@ -1651,10 +1708,12 @@ function partiesView(type) {
   const list = db.parties.filter((p) => p.type === type && (!q || p.name.toLowerCase().includes(q) || (p.phone || '').includes(q)))
     .map((p) => ({ p, bal: ledger(p).balance }))
     .sort((a, b) => b.bal - a.bal || a.p.name.localeCompare(b.p.name));
-  const total = list.reduce((s, x) => s + x.bal, 0);
+  const total = list.reduce((s, x) => s + Math.max(0, x.bal), 0);
+  const owesUs = isCust ? 0 : list.reduce((s, x) => s + Math.max(0, -x.bal), 0);
   return `
   <div class="head"><h1>${t(isCust ? 'Customer Khata' : 'Dealer Khata')}</h1></div>
-  <div class="stats"><div class="stat"><div class="label">${t(isCust ? 'Total to receive (baqaya)' : 'Total to pay')}</div><div class="value ${total > 0 ? 'pos' : ''}">${rs(total)}</div></div></div>
+  <div class="stats"><div class="stat"><div class="label">${t(isCust ? 'Total to receive (baqaya)' : 'Total to pay')}</div><div class="value ${total > 0 ? 'pos' : ''}">${rs(total)}</div></div>
+    ${owesUs > 0.004 ? `<div class="stat"><div class="label">${t('Dealers owe us (our invoices)')}</div><div class="value pos">${rs(owesUs)}</div></div>` : ''}</div>
   <div class="card">
     <h2>${t(isCust ? 'Add customer' : 'Add dealer')}</h2>
     <form class="row" onsubmit="addParty(event,'${type}')">
@@ -1668,10 +1727,11 @@ function partiesView(type) {
   <div class="card">
     <div style="margin-bottom:12px"><input placeholder="${t('Search by name or phone…')}" value="${h(partySearch)}" oninput="partySearch=this.value; rerenderKeepFocus(this)"></div>
     ${list.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>${t('Name')}</th><th>${t('Phone')}</th><th class="num">${t(isCust ? 'They owe (baqaya)' : 'We owe')}</th></tr></thead>
+      <thead><tr><th>${t('Name')}</th><th>${t('Phone')}</th><th class="num">${t(isCust ? 'They owe (baqaya)' : 'We owe')}</th><th class="no-print"></th></tr></thead>
       <tbody>${list.map(({ p, bal }) => `<tr class="click" onclick="go('#/party/${p.id}')">
         <td>${h(p.name)}</td><td>${h(p.phone)}</td>
-        <td class="num">${bal > 0.004 ? `<span class="pos">${rs(bal)}</span>` : bal < -0.004 ? `<span class="neg">${rs(-bal)} ${t('advance')}</span>` : `<span class="tag green">${t('Clear')}</span>`}</td>
+        <td class="num">${bal > 0.004 ? `<span class="pos">${rs(bal)}</span>` : bal < -0.004 ? `<span class="neg">${rs(-bal)} ${t(isCust ? 'advance' : 'they owe us')}</span>` : `<span class="tag green">${t('Clear')}</span>`}</td>
+        <td class="num no-print"><a class="btn small" href="#/doc/new/invoice/${p.id}" onclick="event.stopPropagation()">+ ${t('Invoice')}</a></td>
       </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${t(isCust ? 'No customers yet.' : 'No dealers yet.')}</div>`}
   </div>`;
 }
@@ -1693,9 +1753,11 @@ function partyView(id) {
   const docs = db.docs.filter((d) => d.partyId === p.id);
   const open = docs.filter((d) => KINDS[d.kind].ledger && payInfo(d).status !== 'paid').sort(byDate);
   const s = db.settings;
+  // Customer: positive = they owe us. Dealer: positive = we owe them, negative = they owe us (our invoices).
+  const balLabel = isCust ? (balance < -0.004 ? 'Advance' : 'Balance due') : (balance < -0.004 ? 'Dealer owes us' : 'We owe dealer');
   const waText = [`*${s.company}*`, `${t('Khata statement')}: ${p.name}`, `${t('Date')}: ${fdate(today())}`, '',
     ...open.map((d) => `${d.no} (${fdate(d.date)}): ${rs(payInfo(d).due)}`), '',
-    `*${t(isCust ? 'Balance due' : 'Balance')}: ${rs(balance)}*`, s.bank ? '\n' + s.bank : '', s.phone ? `📞 ${s.phone}` : ''].join('\n').trim();
+    `*${t(balLabel)}: ${rs(Math.abs(balance))}*`, s.bank ? '\n' + s.bank : '', s.phone ? `📞 ${s.phone}` : ''].join('\n').trim();
 
   return `
   <div class="head no-print">
@@ -1703,22 +1765,28 @@ function partyView(id) {
     <div class="actions">
       <button onclick="window.print()">${t('Print statement')}</button>
       ${p.phone ? `<a class="btn wa" href="${h(waLink(p.phone, waText))}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
-      <a class="btn" href="#/doc/new/${isCust ? 'invoice' : 'purchase'}">+ ${t(isCust ? 'Invoice' : 'Purchase')}</a>
+      <a class="btn primary" href="#/doc/new/invoice/${p.id}">+ ${t('Add invoice')}</a>
+      ${isCust ? '' : `<a class="btn" href="#/doc/new/purchase/${p.id}">+ ${t('Purchase')}</a>`}
+      <a class="btn" href="#/doc/new/quote/${p.id}">+ ${t('Quotation')}</a>
     </div>
   </div>
   <div class="card">
     <h1>${h(p.name)}</h1>
     <div class="muted">${[p.phone, p.address].filter(Boolean).map(h).join(' · ') || t('No contact details')}</div>
     <div class="stat" style="margin-top:12px;max-width:320px">
-      <div class="label">${t(isCust ? 'Customer owes us (baqaya)' : 'We owe dealer')}</div>
-      <div class="value ${balance > 0.004 ? 'pos' : 'neg'}">${balance < -0.004 ? rs(-balance) + ' ' + t('advance') : rs(balance)}</div>
+      <div class="label">${t(isCust ? (balance < -0.004 ? 'Advance' : 'Customer owes us (baqaya)') : balLabel)}</div>
+      <div class="value ${Math.abs(balance) > 0.004 ? 'pos' : 'neg'}">${rs(Math.abs(balance))}</div>
+    </div>
+    <div class="actions no-print" style="margin-top:12px">
+      <a class="btn primary" href="#/doc/new/invoice/${p.id}">+ ${t('Add invoice')}</a>
+      <span class="note" style="margin:0">${t('The invoice amount is added to this khata automatically.')}</span>
     </div>
   </div>
 
   ${open.length ? `<div class="card no-print">
     <h2>${t('Unpaid bills')}</h2>
     <div class="table-wrap"><table><thead><tr><th>${t('No.')}</th><th>${t('Date')}</th><th class="num">${t('Total')}</th><th class="num">${t('Remaining')}</th><th>${t('Status')}</th></tr></thead>
-    <tbody>${open.map((d) => { const pi = payInfo(d); return `<tr class="click" onclick="go('#/doc/view/${d.id}')"><td>${h(d.no)}</td><td>${fdate(d.date)}</td><td class="num">${rs(pi.total)}</td><td class="num pos">${rs(pi.due)}</td><td>${statusTag(pi.status)}</td></tr>`; }).join('')}</tbody></table></div>
+    <tbody>${open.map((d) => { const pi = payInfo(d); return `<tr class="click" onclick="go('#/doc/view/${d.id}')"><td>${t(KINDS[d.kind].label)} ${h(d.no)}${isCust ? '' : ` <span class="muted">(${t(flowOf(d.kind) === 'in' ? 'they pay us' : 'we pay them')})</span>`}</td><td>${fdate(d.date)}</td><td class="num">${rs(pi.total)}</td><td class="num pos">${rs(pi.due)}</td><td>${statusTag(pi.status)}</td></tr>`; }).join('')}</tbody></table></div>
   </div>` : ''}
 
   <div class="card no-print">
@@ -1727,6 +1795,7 @@ function partyView(id) {
       <div><label for="e-kind">${t('Type')}</label>
         <select id="e-kind">
           <option value="pay">${t(isCust ? 'Payment received from customer' : 'Payment made to dealer')}</option>
+          ${isCust ? '' : `<option value="recv" ${balance < -0.004 ? 'selected' : ''}>${t('Payment received from dealer')}</option>`}
           <option value="charge">${t(isCust ? 'Amount charged to customer' : 'Amount charged by dealer')}</option>
         </select></div>
       <div><label for="e-doc">${t('For bill')}</label>
@@ -1742,13 +1811,13 @@ function partyView(id) {
   <div class="card">
     <h2>${t('Khata statement')}</h2>
     ${rows.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>${t('Date')}</th><th>${t('Details')}</th><th class="num">${t(isCust ? 'Debit (bill)' : 'Debit (paid)')}</th><th class="num">${t(isCust ? 'Credit (received)' : 'Credit (bill)')}</th><th class="num">${t('Balance')}</th><th class="no-print"></th></tr></thead>
+      <thead><tr><th>${t('Date')}</th><th>${t('Details')}</th><th class="num">${t(isCust ? 'Debit (bill)' : 'Debit (paid / our invoice)')}</th><th class="num">${t(isCust ? 'Credit (received)' : 'Credit (their bill / received)')}</th><th class="num">${t('Balance')}</th><th class="no-print"></th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
         <td>${fdate(r.date)}</td>
         <td>${r.link ? `<a href="${r.link}">${h(r.desc)}</a>` : h(r.desc)}</td>
         <td class="num">${r.dr ? rs(r.dr) : ''}</td>
         <td class="num">${r.cr ? rs(r.cr) : ''}</td>
-        <td class="num">${rs(r.bal)}</td>
+        <td class="num">${r.bal < -0.004 ? `${rs(-r.bal)} <span class="muted">${t(isCust ? 'advance' : 'they owe us')}</span>` : rs(r.bal)}</td>
         <td class="no-print">${r.entryId ? `<button class="small danger" onclick="deleteEntry('${r.entryId}')" aria-label="${t('Delete')}">✕</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${t('No entries yet.')}</div>`}
   </div>
@@ -1767,12 +1836,15 @@ function partyView(id) {
 }
 window.addEntry = (e, partyId) => {
   e.preventDefault();
-  const kind = $('#e-kind').value;
-  const amt = num($('#e-amt').value);
-  const docId = kind === 'pay' ? $('#e-doc').value : '';
-  db.entries.push({ id: uid(), partyId, kind, amount: amt, date: $('#e-date').value, note: $('#e-note').value.trim(), ...(docId ? { docId } : {}) });
   const p = party(partyId);
-  log(kind === 'pay' ? (p.type === 'customer' ? 'Payment received' : 'Payment made') : 'Amount charged', `${p.name} – ${rs(amt)}`);
+  let kind = $('#e-kind').value;
+  const amt = num($('#e-amt').value);
+  const docId = kind !== 'charge' ? $('#e-doc').value : '';
+  // A payment for a chosen bill always goes in that bill's direction (our invoice → received, their bill → paid).
+  const doc = docId && db.docs.find((d) => d.id === docId);
+  if (doc) kind = payKind(p, flowOf(doc.kind));
+  db.entries.push({ id: uid(), partyId, kind, amount: amt, date: $('#e-date').value, note: $('#e-note').value.trim(), ...(docId ? { docId } : {}) });
+  log(kind === 'charge' ? 'Amount charged' : entryFlow(p, { kind }) === 'in' ? 'Payment received' : 'Payment made', `${p.name} – ${rs(amt)}`);
   save(); render();
 };
 window.deleteEntry = (id) => {

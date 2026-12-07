@@ -8,6 +8,8 @@ A web app for phone and computer, in **English and اردو**. It covers:
 - **Payments linked to invoices**: a payment in the khata marks invoices Paid automatically (oldest first, or choose the bill)
 - **Inventory / Stock**: purchases add stock and invoices remove it, with low-stock alerts; you cannot sell more than you have
 - **Customer and Dealer Khata**: balances (baqaya), unpaid bills, printable statement, WhatsApp statement
+- **Invoices for dealers**: bill a dealer from their khata (Add invoice); the dealer khata shows both what we owe them and what they owe us, and sets one off against the other
+- **Bill photos**: attach photos or PDFs of bills to purchases, expenses and khata entries; the dealer khata shows all their bills in one place. Photos are made smaller on the phone, saved on the device first and uploaded to Supabase Storage (bucket `bills`) when online
 - **Expenses**: rent, salary, fuel and more, by month and category
 - **Reports & Profit**: sales, cost of goods, gross and net profit, cash flow, and product-wise, customer-wise and expense-wise reports for any dates
 - **Activity log**: who created, edited or deleted what, and when

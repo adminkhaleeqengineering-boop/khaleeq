@@ -119,4 +119,27 @@ grant select, update on public.profiles to authenticated;
 grant select, insert, update on public.records to authenticated;
 grant execute on function public.my_role() to authenticated;
 
+-- 4. Bill photos (purchases, expenses, khata) ------------------------------------
+-- A private storage folder. Only Admin and Office can see, add or remove photos.
+insert into storage.buckets (id, name, public)
+values ('bills', 'bills', false)
+on conflict (id) do nothing;
+
+drop policy if exists "bills: staff read" on storage.objects;
+create policy "bills: staff read" on storage.objects for select to authenticated
+  using (bucket_id = 'bills' and public.my_role() in ('admin', 'office'));
+
+drop policy if exists "bills: staff add" on storage.objects;
+create policy "bills: staff add" on storage.objects for insert to authenticated
+  with check (bucket_id = 'bills' and public.my_role() in ('admin', 'office'));
+
+drop policy if exists "bills: staff change" on storage.objects;
+create policy "bills: staff change" on storage.objects for update to authenticated
+  using (bucket_id = 'bills' and public.my_role() in ('admin', 'office'))
+  with check (bucket_id = 'bills' and public.my_role() in ('admin', 'office'));
+
+drop policy if exists "bills: staff remove" on storage.objects;
+create policy "bills: staff remove" on storage.objects for delete to authenticated
+  using (bucket_id = 'bills' and public.my_role() in ('admin', 'office'));
+
 select 'Setup complete ✔' as result;

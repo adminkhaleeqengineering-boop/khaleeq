@@ -274,10 +274,11 @@ function syncBadge() {
     ok: ['✓', t('Synced'), 'ok'],
     offline: ['⚠', n ? t('Offline – {n} changes waiting', { n }) : t('Offline'), 'warn'],
     error: ['⚠', t('Sync problem'), 'warn'],
-    idle: ['⟳', n ? t('{n} changes waiting', { n }) : t('Synced'), ''],
+    idle: ['⟳', n || pendingFiles ? t('{n} changes waiting', { n: n + pendingFiles }) : t('Synced'), ''],
   };
+  if (syncState === 'ok' && pendingFiles) map.ok = ['⚠', t('{n} photos not uploaded', { n: pendingFiles }), 'warn'];
   const [icon, label, cls] = map[syncState] || map.idle;
-  return `<button id="syncBadge" class="small sync ${cls}" onclick="syncNow(true)" title="${h(syncErr || lastSynced)}">${icon} <span class="sync-label">${label}</span></button>`;
+  return `<button id="syncBadge" class="small sync ${cls}" onclick="syncNow(true)" title="${h(syncErr || (pendingFiles && fileErr) || lastSynced)}">${icon} <span class="sync-label">${label}</span></button>`;
 }
 async function syncNow(manual) {
   if (!canSync()) return;
@@ -290,6 +291,8 @@ async function syncNow(manual) {
     if (data && data.session) session = data.session;
     await pushChanges();
     changed = await pullChanges();
+    // Photos go up separately, so a photo problem never stops the invoices and khata from syncing.
+    try { await syncFiles(); fileErr = ''; } catch (e) { fileErr = e.message; await countPendingFiles(); }
     lastSynced = new Date().toLocaleTimeString();
     if (role === 'admin') {
       const { count } = await sb.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'pending');
@@ -350,6 +353,7 @@ async function startCloud() {
   if (/access_token|error_description|type=recovery/.test(location.hash)) location.hash = '#/';
   cloudReady = true;
   render();
+  await countPendingFiles();
   syncNow();
   sb.auth.onAuthStateChange((evt, s) => {
     if (evt === 'PASSWORD_RECOVERY') { session = s; recovery = true; render(); }
@@ -360,6 +364,243 @@ async function startCloud() {
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
   setInterval(() => syncNow(), 60000);
 }
+
+/* ---------- Bill photos (attachments) ----------
+ * A photo is made smaller on the device and kept in the browser's file store
+ * (IndexedDB), so it is never lost even without internet. With online sync it
+ * is then uploaded to Supabase Storage (bucket "bills") and other devices
+ * download it when they open it. Records only keep a short list:
+ *   files: [{ id, name, type, size, at }] */
+const FILE_BUCKET = 'bills';
+const FILE_DEL_KEY = 'khaleeq-file-del';
+const FILE_MAX = 10 * 1024 * 1024;
+const FILE_OWNERS = { doc: 'docs', expense: 'expenses', entry: 'entries' };
+const fileUrls = new Map();   // file id -> object URL shown on screen
+let pendingFiles = 0;         // photos saved here but not uploaded yet
+let fileErr = '';             // last upload problem (shown under the photos)
+let fileDbP = null;
+function fileDb() {
+  if (!fileDbP) fileDbP = new Promise((res, rej) => {
+    if (!window.indexedDB) { rej(new Error('No file storage in this browser')); return; }
+    const r = indexedDB.open('khaleeq-files', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('files');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+  return fileDbP;
+}
+async function idb(mode, fn) {
+  const d = await fileDb();
+  return new Promise((res, rej) => {
+    const tx = d.transaction('files', mode);
+    const req = fn(tx.objectStore('files'));
+    tx.oncomplete = () => res(req ? req.result : undefined);
+    tx.onerror = () => rej(tx.error);
+    tx.onabort = () => rej(tx.error);
+  });
+}
+const fileGet = (id) => idb('readonly', (s) => s.get(id)).catch(() => null);
+const filePut = (id, v) => idb('readwrite', (s) => s.put(v, id));
+const fileDrop = (id) => idb('readwrite', (s) => s.delete(id)).catch(() => {});
+const fileKeys = () => idb('readonly', (s) => s.getAllKeys()).catch(() => []);
+const fileClear = () => idb('readwrite', (s) => s.clear()).catch(() => {});
+
+const isPdf = (f) => f && (f.type === 'application/pdf' || /\.pdf$/i.test(f.name || ''));
+const fileRec = (owner, id) => (db[FILE_OWNERS[owner]] || []).find((x) => x.id === id);
+function allFileRefs() {
+  const out = new Map();
+  Object.entries(FILE_OWNERS).forEach(([owner, coll]) => (db[coll] || []).forEach((r) => (r.files || []).forEach((f) => out.set(f.id, { f, owner, rec: r }))));
+  return out;
+}
+
+/* Make a phone photo small (max 1600 px, JPEG) so it uploads fast and uses little space. */
+async function shrinkImage(file) {
+  const isImg = /^image\//.test(file.type) || /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name || '');
+  if (!isImg) return file;
+  try {
+    const url = URL.createObjectURL(file);
+    const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+    URL.revokeObjectURL(url);
+    const w = img.naturalWidth, hgt = img.naturalHeight;
+    const sc = Math.min(1, 1600 / Math.max(w, hgt));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * sc)); c.height = Math.max(1, Math.round(hgt * sc));
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.75));
+    if (blob && (blob.size < file.size || !/^image\/(jpeg|png|webp)$/.test(file.type))) return blob;
+  } catch (e) { /* keep the original file */ }
+  return file;
+}
+/* Save chosen files on this device; returns the short list to keep in the record. */
+async function storeFiles(list) {
+  const out = [];
+  for (const file of Array.from(list || [])) {
+    const blob = await shrinkImage(file);
+    if (blob.size > FILE_MAX) { alert(t('{name} is too big (max 10 MB).', { name: file.name })); continue; }
+    const id = uid() + uid().slice(-4);
+    const type = blob.type || file.type || 'application/octet-stream';
+    try { await filePut(id, { blob, type, pending: cloud, t: Date.now() }); }
+    catch (e) { alert(t('Could not save the photo on this device:') + ' ' + e.message); continue; }
+    out.push({ id, name: file.name || 'photo.jpg', type, size: blob.size, at: today() });
+  }
+  if (out.length && cloud) { pendingFiles += out.length; scheduleSync(); }
+  return out;
+}
+function forgetFile(id) {
+  fileDrop(id);
+  if (fileUrls.has(id)) { URL.revokeObjectURL(fileUrls.get(id)); fileUrls.delete(id); }
+  if (cloud) {
+    let dels = [];
+    try { dels = JSON.parse(lsGet(FILE_DEL_KEY) || '[]'); } catch (e) {}
+    if (!dels.includes(id)) dels.push(id);
+    lsSet(FILE_DEL_KEY, JSON.stringify(dels));
+  }
+}
+const forgetFiles = (rec) => (rec && rec.files || []).forEach((f) => forgetFile(f.id));
+
+/* Upload waiting photos and remove deleted ones (runs with every sync). */
+async function syncFiles() {
+  const refs = allFileRefs();
+  for (const id of await fileKeys()) {
+    const v = await fileGet(id);
+    if (!v) continue;
+    if (!refs.has(id)) {
+      // Not used by any record (e.g. a draft that was cancelled): clean up after a day.
+      if (Date.now() - (v.t || 0) > 86400000) await fileDrop(id);
+      continue;
+    }
+    if (!v.pending) continue;
+    const { error } = await sb.storage.from(FILE_BUCKET).upload(id, v.blob, { upsert: true, contentType: v.type || v.blob.type || 'application/octet-stream' });
+    if (error) throw new Error(error.message);
+    v.pending = false;
+    await filePut(id, v);
+  }
+  let dels = [];
+  try { dels = JSON.parse(lsGet(FILE_DEL_KEY) || '[]'); } catch (e) {}
+  if (dels.length) {
+    const { error } = await sb.storage.from(FILE_BUCKET).remove(dels);
+    if (error) throw new Error(error.message);
+    lsDel(FILE_DEL_KEY);
+  }
+  pendingFiles = 0;
+}
+async function countPendingFiles() {
+  let n = 0;
+  const refs = allFileRefs();
+  for (const id of await fileKeys()) { const v = await fileGet(id); if (v && v.pending && refs.has(id)) n++; }
+  pendingFiles = n;
+  return n;
+}
+
+/* Get a picture to show: from this device, or download it from the server once. */
+async function fileUrl(id) {
+  if (fileUrls.has(id)) return fileUrls.get(id);
+  let v = await fileGet(id);
+  if (!v && cloud && session) {
+    const { data, error } = await sb.storage.from(FILE_BUCKET).download(id);
+    if (!error && data) { v = { blob: data, type: data.type, pending: false, t: Date.now() }; filePut(id, v).catch(() => {}); }
+  }
+  if (!v) return '';
+  const u = URL.createObjectURL(v.blob);
+  fileUrls.set(id, u);
+  return u;
+}
+/* Fill in the small pictures after the page is drawn. */
+function hydrateFiles() {
+  $$('[data-fid]:not([data-done])').forEach(async (el) => {
+    el.dataset.done = '1';
+    if (el.dataset.pdf) return;
+    const u = await fileUrl(el.dataset.fid);
+    const img = el.querySelector('img');
+    if (u && img) img.src = u;
+    else el.classList.add('missing');
+  });
+}
+
+function fileThumb(f, delJs) {
+  return `<span class="thumb-wrap">
+    <button type="button" class="thumb" data-fid="${h(f.id)}" ${isPdf(f) ? 'data-pdf="1"' : ''} onclick="viewFile('${h(f.id)}')" title="${h(f.name)}">
+      ${isPdf(f) ? `<span class="pdf">📄<br>PDF</span>` : `<img alt="${h(f.name)}"><span class="wait">⏳</span>`}
+    </button>
+    ${delJs ? `<button type="button" class="thumb-del" onclick="${delJs}" aria-label="${t('Remove photo')}">✕</button>` : ''}
+  </span>`;
+}
+const fileInput = (onchange, id) => `<label class="btn small add-file">📷 ${t('Add photo / PDF')}
+  <input type="file" ${id ? `id="${id}"` : ''} accept="image/*,application/pdf" multiple ${onchange ? `onchange="${onchange}"` : ''}></label>`;
+/* Photos of one saved record, with add and remove. */
+function filesBox(owner, id) {
+  const rec = fileRec(owner, id);
+  const files = (rec && rec.files) || [];
+  return `<div class="files">
+    ${files.map((f) => fileThumb(f, `removeFile('${owner}','${id}','${h(f.id)}')`)).join('')}
+    ${fileInput(`attachFiles('${owner}','${id}',this)`)}
+  </div>
+  ${cloud && fileErr && files.length ? `<div class="note" style="color:var(--bad)">⚠ ${t('Photos not uploaded yet')}: ${h(fileErr)}</div>` : ''}`;
+}
+/* Small 📎 button for lists; opens the photos window. */
+const clipBtn = (owner, rec) => `<button type="button" class="small clip" onclick="event.stopPropagation(); openFiles('${owner}','${rec.id}')" title="${t('Bill photos')}">📎${(rec.files || []).length ? ' ' + rec.files.length : '+'}</button>`;
+
+window.pickedFiles = (input) => {
+  const n = input.files ? input.files.length : 0;
+  const el = input.closest('div').querySelector('.picked');
+  if (el) el.textContent = n ? '✔ ' + t('{n} photo(s) selected', { n }) : '';
+};
+window.attachFiles = async (owner, id, input) => {
+  const rec = fileRec(owner, id);
+  if (!rec) return;
+  const added = await storeFiles(input.files);
+  input.value = '';
+  if (!added.length) return;
+  rec.files = [...(rec.files || []), ...added];
+  log('Attached photo', `${rec.no || rec.category || rec.note || ''} (${added.length})`);
+  save(); render();
+};
+window.removeFile = (owner, id, fid) => {
+  const rec = fileRec(owner, id);
+  if (!rec || !confirm(t('Remove this photo?'))) return;
+  rec.files = (rec.files || []).filter((f) => f.id !== fid);
+  if (!rec.files.length) delete rec.files;
+  forgetFile(fid);
+  log('Removed photo', rec.no || rec.category || '');
+  save(); render();
+};
+
+/* Photos window for expenses and khata entries. */
+let filesModal = null;
+window.openFiles = (owner, id) => { filesModal = { owner, id }; drawModal(); };
+window.closeFiles = () => { filesModal = null; drawModal(); };
+function drawModal() {
+  let el = $('#filesModal');
+  const rec = filesModal && fileRec(filesModal.owner, filesModal.id);
+  if (!rec) { if (el) el.remove(); filesModal = null; return; }
+  if (!el) { el = document.createElement('div'); el.id = 'filesModal'; el.className = 'overlay no-print'; document.body.appendChild(el); }
+  const title = filesModal.owner === 'expense' ? `${t(rec.category)} · ${rs(rec.amount)}` : `${fdate(rec.date)} · ${rs(rec.amount)}${rec.note ? ' · ' + rec.note : ''}`;
+  el.innerHTML = `<div class="sheet" role="dialog" aria-modal="true">
+    <div class="sheet-head"><h2>📎 ${t('Bill photos')}</h2><button class="small" onclick="closeFiles()">${t('Close')}</button></div>
+    <div class="muted" style="margin-bottom:10px">${h(title)}</div>
+    ${filesBox(filesModal.owner, filesModal.id)}
+  </div>`;
+  el.onclick = (e) => { if (e.target === el) closeFiles(); };
+  hydrateFiles();
+}
+
+/* Full-size view of one photo. */
+window.viewFile = async (id) => {
+  const ref = allFileRefs().get(id);
+  const f = ref ? ref.f : { id, name: 'file' };
+  const u = await fileUrl(id);
+  if (!u) { alert(t(cloud ? 'This photo is not on the server yet. It will appear after the device that added it is online.' : 'Photo not found on this device.')); return; }
+  let el = $('#viewer');
+  if (!el) { el = document.createElement('div'); el.id = 'viewer'; el.className = 'overlay viewer no-print'; document.body.appendChild(el); }
+  el.innerHTML = `<div class="viewer-bar">
+      <a class="btn small" href="${u}" download="${h(f.name)}">⬇ ${t('Download')}</a>
+      ${isPdf(f) ? `<a class="btn small" href="${u}" target="_blank" rel="noopener">${t('Open')}</a>` : ''}
+      <button class="small" onclick="this.closest('#viewer').remove()">✕ ${t('Close')}</button></div>
+    ${isPdf(f) ? `<iframe src="${u}" title="${h(f.name)}"></iframe>` : `<img src="${u}" alt="${h(f.name)}">`}`;
+  el.onclick = (e) => { if (e.target === el) el.remove(); };
+};
 
 /* ---------- Helpers ---------- */
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -545,10 +786,10 @@ function ledger(p) {
     const tt = docTotals(d);
     const label = `${t(KINDS[d.kind].label)} ${d.no}`;
     if (flowOf(d.kind) === 'in') {
-      rows.push({ date: d.date, desc: label, dr: tt.total, cr: 0, link: `#/doc/view/${d.id}` });
+      rows.push({ date: d.date, desc: label, dr: tt.total, cr: 0, link: `#/doc/view/${d.id}`, docId: d.id });
       if (tt.paid) rows.push({ date: d.date, desc: t('Received with {no}', { no: d.no }), dr: 0, cr: tt.paid, link: `#/doc/view/${d.id}` });
     } else {
-      rows.push({ date: d.date, desc: label, dr: 0, cr: tt.total, link: `#/doc/view/${d.id}` });
+      rows.push({ date: d.date, desc: label, dr: 0, cr: tt.total, link: `#/doc/view/${d.id}`, docId: d.id });
       if (tt.paid) rows.push({ date: d.date, desc: t('Paid with {no}', { no: d.no }), dr: tt.paid, cr: 0, link: `#/doc/view/${d.id}` });
     }
   });
@@ -678,6 +919,8 @@ function render() {
       <main id="main">${banners()}${html}</main>
     </div>`;
   afterRender(parts);
+  drawModal();
+  hydrateFiles();
   window.scrollTo(0, 0);
 }
 
@@ -716,11 +959,13 @@ window.closeMenu = () => { const s = $('#side'); if (s) s.classList.remove('open
 window.logout = async () => {
   if (cloud) {
     if (canSync()) await syncNow();
-    const waiting = canSync() ? pendingChanges().length : 0;
+    const waiting = canSync() ? pendingChanges().length + await countPendingFiles() : 0;
     if (waiting && !confirm(t('{n} changes are not sent to the server yet (no internet?). If you log out now they will be lost. Log out anyway?', { n: waiting }))) return;
     try { await sb.auth.signOut(); } catch (e) {}
     // Remove this account's business data from the device.
-    lsDel(ME_KEY); lsDel(SYNC_KEY); lsDel(KEY);
+    lsDel(ME_KEY); lsDel(SYNC_KEY); lsDel(KEY); lsDel(FILE_DEL_KEY);
+    await fileClear(); fileUrls.forEach((u) => URL.revokeObjectURL(u)); fileUrls.clear();
+    filesModal = null; pendingFiles = 0; fileErr = '';
     try { Object.keys(localStorage).filter((k) => k.startsWith(DRAFT_PREFIX)).forEach(lsDel); } catch (e) {}
     db = load(); _alloc = null;
     syncMeta = { cursor: '', hashes: {} };
@@ -979,7 +1224,7 @@ function docTable(list, showKind) {
       const isLedger = KINDS[d.kind].ledger;
       return `<tr class="click" onclick="go('#/doc/view/${d.id}')">
         ${showKind ? `<td><span class="tag">${t(KINDS[d.kind].label)}</span></td>` : ''}
-        <td>${h(d.no)}</td><td>${fdate(d.date)}</td><td>${h(p ? p.name : '-')}${p && p.type === 'dealer' && d.kind !== 'purchase' ? ` <span class="tag">${t('Dealer')}</span>` : ''}</td>
+        <td>${h(d.no)}${(d.files || []).length ? ` <span class="muted" title="${t('Bill photos')}">📎${d.files.length}</span>` : ''}</td><td>${fdate(d.date)}</td><td>${h(p ? p.name : '-')}${p && p.type === 'dealer' && d.kind !== 'purchase' ? ` <span class="tag">${t('Dealer')}</span>` : ''}</td>
         <td class="num">${rs(pi.total)}</td>
         <td class="num">${isLedger ? (pi.due > 0.004 ? `<span class="pos">${rs(pi.due)}</span>` : rs(0)) : '<span class="muted">–</span>'}</td>
         <td>${isLedger ? statusTag(pi.status) : quoteTag(d)}</td>
@@ -1091,6 +1336,7 @@ function docEdit(mode, arg, forParty) {
     </div>
     <div class="totals" id="totals"></div>
     <div class="field" style="margin-top:12px"><label for="f-notes">${t('Notes')}</label><textarea id="f-notes">${h(d.notes)}</textarea></div>
+    <div class="field"><label>📎 ${t(d.kind === 'purchase' ? "Supplier's bill photo" : 'Photos / attachments')}</label><div id="docFiles"></div></div>
 
     <div class="actions">
       <button class="primary">${t('Save')}</button>
@@ -1173,7 +1419,25 @@ function bindDocEdit() {
       <div class="note">${h(amountWords(tt.total))}</div>`;
     checkStock();
   };
-  drawRows(); drawTotals();
+  const original = d.id ? db.docs.find((x) => x.id === d.id) : null;
+  const drawFiles = () => {
+    $('#docFiles').innerHTML = `<div class="files">${(d.files || []).map((f) => fileThumb(f, `editRemoveFile('${h(f.id)}')`)).join('')}${fileInput('editAddFiles(this)')}</div>`;
+    hydrateFiles();
+  };
+  window.editAddFiles = async (input) => {
+    const added = await storeFiles(input.files);
+    input.value = '';
+    if (!added.length) return;
+    d.files = [...(d.files || []), ...added];
+    drawFiles(); saveDraft();
+  };
+  window.editRemoveFile = (fid) => {
+    d.files = (d.files || []).filter((f) => f.id !== fid);
+    // A photo that was never saved with the bill can go at once; a saved one is removed when you press Save.
+    if (!original || !(original.files || []).some((f) => f.id === fid)) forgetFile(fid);
+    drawFiles(); saveDraft();
+  };
+  drawRows(); drawTotals(); drawFiles();
 
   body.addEventListener('input', (e) => {
     const el = e.target; const i = +el.dataset.i;
@@ -1233,6 +1497,9 @@ function bindDocEdit() {
     doc.items = doc.items.filter((it) => String(it.desc).trim() || num(it.rate));
     doc.discount = num(doc.discount); doc.taxPct = num(doc.taxPct); doc.paid = num(doc.paid);
     if (!doc.items.length) { alert(t('Please add at least one item.')); return; }
+    if (!(doc.files || []).length) delete doc.files;
+    const kept = new Set((doc.files || []).map((f) => f.id));
+    const removedFiles = ((original && original.files) || []).filter((f) => !kept.has(f.id));
 
     const type = curType();
     let p = db.parties.find((x) => x.type === type && x.name.toLowerCase() === name.toLowerCase());
@@ -1251,6 +1518,7 @@ function bindDocEdit() {
       if (i >= 0) db.docs[i] = doc; else db.docs.push(doc);
       log('Edited ' + KINDS[doc.kind].label, `${doc.no} – ${p.name} – ${before !== total ? `${before} → ${total}` : total}`);
     }
+    removedFiles.forEach((f) => forgetFile(f.id));
     save();
     clearDraft();
     location.hash = `#/doc/view/${doc.id}`;
@@ -1318,6 +1586,11 @@ function docView(id) {
     </div>
   </div>
   ${statusBar}
+  <div class="card no-print">
+    <h2 style="margin-bottom:8px">📎 ${t(d.kind === 'purchase' ? "Supplier's bill photo" : 'Photos / attachments')}</h2>
+    ${d.kind === 'purchase' && !(d.files || []).length ? `<p class="note" style="margin-top:0">${t('Take a photo of the bill the dealer gave you, or attach their PDF invoice.')}</p>` : ''}
+    ${filesBox('doc', d.id)}
+  </div>
   <div class="doc" dir="${docDir()}" lang="${db.settings.docLang}" style="--doc:${safeColor(s.color)}">
     ${docHeader(s, dt(k.label), d.no, d.date)}
     <div class="doc-meta">
@@ -1371,6 +1644,7 @@ window.convertDoc = (id) => {
   const d = { ...structuredClone(src), id: uid(), kind: 'invoice', no: nextNo('invoice'), date: today(), paid: 0,
     notes: (src.notes ? src.notes + '\n' : '') + `Ref: ${src.no}` };
   delete d.status;
+  delete d.files; // photos stay with the quotation
   db.docs.push(d);
   log('Created Invoice', `${d.no} from ${src.no}`);
   save();
@@ -1380,6 +1654,7 @@ window.deleteDoc = (id) => {
   const d = db.docs.find((x) => x.id === id);
   if (!d || !confirm(t('Delete {kind} {no}? This cannot be undone.', { kind: t(KINDS[d.kind].label), no: d.no }))) return;
   db.docs = db.docs.filter((x) => x.id !== id);
+  forgetFiles(d);
   db.entries.forEach((e) => { if (e.docId === id) delete e.docId; });
   log('Deleted ' + KINDS[d.kind].label, `${d.no} – ${(party(d.partyId) || {}).name || ''} – ${rs(docTotals(d).total)}`);
   save();
@@ -1547,6 +1822,7 @@ function expensesView() {
         <datalist id="catList">${cats.map((c) => `<option value="${h(c)}">${h(t(c))}</option>`).join('')}</datalist></div>
       <div><label for="x-amt">${t('Amount')}</label><input id="x-amt" type="number" step="any" min="0" required></div>
       <div><label for="x-note">${t('Details')}</label><input id="x-note" placeholder="${t('e.g. shop rent November')}"></div>
+      <div style="flex:0 0 auto"><label>${t('Bill / receipt photo')}</label>${fileInput('pickedFiles(this)', 'x-files')}<div class="note picked"></div></div>
       <div style="flex:0 0 auto"><button class="primary">${t('Add')}</button></div>
     </form>
   </div>
@@ -1559,13 +1835,15 @@ function expensesView() {
     ${list.length ? `<div class="table-wrap"><table>
       <thead><tr><th>${t('Date')}</th><th>${t('Category')}</th><th>${t('Details')}</th><th class="num">${t('Amount')}</th><th></th></tr></thead>
       <tbody>${list.map((x) => `<tr><td>${fdate(x.date)}</td><td>${h(t(x.category))}</td><td>${h(x.note)}</td><td class="num">${rs(x.amount)}</td>
-        <td><button class="small danger" onclick="deleteExpense('${x.id}')" aria-label="${t('Delete')}">✕</button></td></tr>`).join('')}</tbody>
+        <td class="nowrap">${clipBtn('expense', x)} <button class="small danger" onclick="deleteExpense('${x.id}')" aria-label="${t('Delete')}">✕</button></td></tr>`).join('')}</tbody>
     </table></div>` : `<div class="empty">${t('No expenses in this month.')}</div>`}
   </div>`;
 }
-window.addExpense = (e) => {
+window.addExpense = async (e) => {
   e.preventDefault();
   const x = { id: uid(), date: $('#x-date').value, category: $('#x-cat').value.trim(), amount: num($('#x-amt').value), note: $('#x-note').value.trim() };
+  const files = await storeFiles($('#x-files').files);
+  if (files.length) x.files = files;
   db.expenses.push(x);
   expMonth = x.date.slice(0, 7);
   log('Added expense', `${x.category} – ${rs(x.amount)}`);
@@ -1575,6 +1853,7 @@ window.deleteExpense = (id) => {
   if (!confirm(t('Delete this expense?'))) return;
   const x = db.expenses.find((y) => y.id === id);
   db.expenses = db.expenses.filter((y) => y.id !== id);
+  forgetFiles(x);
   if (x) log('Deleted expense', `${x.category} – ${rs(x.amount)}`);
   save(); render();
 };
@@ -1753,6 +2032,14 @@ function partyView(id) {
   const docs = db.docs.filter((d) => d.partyId === p.id);
   const open = docs.filter((d) => KINDS[d.kind].ledger && payInfo(d).status !== 'paid').sort(byDate);
   const s = db.settings;
+  const entries = db.entries.filter((e) => e.partyId === p.id);
+  const entryById = Object.fromEntries(entries.map((e) => [e.id, e]));
+  const docFiles = Object.fromEntries(docs.map((d) => [d.id, (d.files || []).length]));
+  // All bill photos of this party: from purchases / invoices and from khata entries.
+  const photos = [
+    ...docs.flatMap((d) => (d.files || []).map((f) => ({ f, date: d.date, label: `${t(KINDS[d.kind].label)} ${d.no}`, link: `#/doc/view/${d.id}` }))),
+    ...entries.flatMap((e) => (e.files || []).map((f) => ({ f, date: e.date, label: (e.kind === 'charge' ? t('Amount charged') : entryFlow(p, e) === 'in' ? t('Payment received') : t('Payment made')) + ' ' + rs(e.amount) }))),
+  ].sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   // Customer: positive = they owe us. Dealer: positive = we owe them, negative = they owe us (our invoices).
   const balLabel = isCust ? (balance < -0.004 ? 'Advance' : 'Balance due') : (balance < -0.004 ? 'Dealer owes us' : 'We owe dealer');
   const waText = [`*${s.company}*`, `${t('Khata statement')}: ${p.name}`, `${t('Date')}: ${fdate(today())}`, '',
@@ -1789,6 +2076,11 @@ function partyView(id) {
     <tbody>${open.map((d) => { const pi = payInfo(d); return `<tr class="click" onclick="go('#/doc/view/${d.id}')"><td>${t(KINDS[d.kind].label)} ${h(d.no)}${isCust ? '' : ` <span class="muted">(${t(flowOf(d.kind) === 'in' ? 'they pay us' : 'we pay them')})</span>`}</td><td>${fdate(d.date)}</td><td class="num">${rs(pi.total)}</td><td class="num pos">${rs(pi.due)}</td><td>${statusTag(pi.status)}</td></tr>`; }).join('')}</tbody></table></div>
   </div>` : ''}
 
+  ${photos.length ? `<div class="card no-print">
+    <h2>📎 ${t(isCust ? 'Bill photos' : 'Dealer bills & photos')} <span class="muted" style="font-size:14px">(${photos.length})</span></h2>
+    <div class="files gallery">${photos.map((x) => `<figure>${fileThumb(x.f, '')}<figcaption>${fdate(x.date)}<br>${x.link ? `<a href="${x.link}">${h(x.label)}</a>` : h(x.label)}</figcaption></figure>`).join('')}</div>
+  </div>` : ''}
+
   <div class="card no-print">
     <h2>${t('Add entry')}</h2>
     <form class="row" onsubmit="addEntry(event,'${p.id}')">
@@ -1804,6 +2096,7 @@ function partyView(id) {
       <div><label for="e-amt">${t('Amount')}</label><input id="e-amt" type="number" step="any" min="0" required></div>
       <div><label for="e-date">${t('Date')}</label><input id="e-date" type="date" value="${today()}" required></div>
       <div><label for="e-note">${t('Note (cash, bank, cheque…)')}</label><input id="e-note"></div>
+      <div style="flex:0 0 auto"><label>${t(isCust ? 'Receipt photo' : 'Dealer bill / receipt photo')}</label>${fileInput('pickedFiles(this)', 'e-files')}<div class="note picked"></div></div>
       <div style="flex:0 0 auto"><button class="primary">${t('Save entry')}</button></div>
     </form>
   </div>
@@ -1814,11 +2107,11 @@ function partyView(id) {
       <thead><tr><th>${t('Date')}</th><th>${t('Details')}</th><th class="num">${t(isCust ? 'Debit (bill)' : 'Debit (paid / our invoice)')}</th><th class="num">${t(isCust ? 'Credit (received)' : 'Credit (their bill / received)')}</th><th class="num">${t('Balance')}</th><th class="no-print"></th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
         <td>${fdate(r.date)}</td>
-        <td>${r.link ? `<a href="${r.link}">${h(r.desc)}</a>` : h(r.desc)}</td>
+        <td>${r.link ? `<a href="${r.link}">${h(r.desc)}</a>` : h(r.desc)}${r.docId && (docFiles[r.docId] || 0) ? ` <a class="muted" href="${r.link}" title="${t('Bill photos')}">📎${docFiles[r.docId]}</a>` : ''}</td>
         <td class="num">${r.dr ? rs(r.dr) : ''}</td>
         <td class="num">${r.cr ? rs(r.cr) : ''}</td>
         <td class="num">${r.bal < -0.004 ? `${rs(-r.bal)} <span class="muted">${t(isCust ? 'advance' : 'they owe us')}</span>` : rs(r.bal)}</td>
-        <td class="no-print">${r.entryId ? `<button class="small danger" onclick="deleteEntry('${r.entryId}')" aria-label="${t('Delete')}">✕</button>` : ''}</td>
+        <td class="no-print nowrap">${r.entryId ? `${clipBtn('entry', entryById[r.entryId])} <button class="small danger" onclick="deleteEntry('${r.entryId}')" aria-label="${t('Delete')}">✕</button>` : ''}</td>
       </tr>`).join('')}</tbody></table></div>` : `<div class="empty">${t('No entries yet.')}</div>`}
   </div>
 
@@ -1834,8 +2127,9 @@ function partyView(id) {
     </form>
   </div>`;
 }
-window.addEntry = (e, partyId) => {
+window.addEntry = async (e, partyId) => {
   e.preventDefault();
+  const files = await storeFiles($('#e-files').files);
   const p = party(partyId);
   let kind = $('#e-kind').value;
   const amt = num($('#e-amt').value);
@@ -1843,7 +2137,7 @@ window.addEntry = (e, partyId) => {
   // A payment for a chosen bill always goes in that bill's direction (our invoice → received, their bill → paid).
   const doc = docId && db.docs.find((d) => d.id === docId);
   if (doc) kind = payKind(p, flowOf(doc.kind));
-  db.entries.push({ id: uid(), partyId, kind, amount: amt, date: $('#e-date').value, note: $('#e-note').value.trim(), ...(docId ? { docId } : {}) });
+  db.entries.push({ id: uid(), partyId, kind, amount: amt, date: $('#e-date').value, note: $('#e-note').value.trim(), ...(docId ? { docId } : {}), ...(files.length ? { files } : {}) });
   log(kind === 'charge' ? 'Amount charged' : entryFlow(p, { kind }) === 'in' ? 'Payment received' : 'Payment made', `${p.name} – ${rs(amt)}`);
   save(); render();
 };
@@ -1851,6 +2145,7 @@ window.deleteEntry = (id) => {
   if (!confirm(t('Delete this entry?'))) return;
   const x = db.entries.find((y) => y.id === id);
   db.entries = db.entries.filter((y) => y.id !== id);
+  forgetFiles(x);
   if (x) log('Deleted khata entry', `${(party(x.partyId) || {}).name || ''} – ${rs(x.amount)}`);
   save(); render();
 };
@@ -1866,6 +2161,7 @@ window.deleteParty = (id) => {
   const p = party(id);
   if (!confirm(t('Delete {name} and all their khata entries?', { name: p.name }))) return;
   db.parties = db.parties.filter((x) => x.id !== id);
+  db.entries.filter((x) => x.partyId === id).forEach(forgetFiles);
   db.entries = db.entries.filter((x) => x.partyId !== id);
   log('Deleted ' + p.type, p.name);
   save(); location.hash = `#/parties/${p.type}`;
